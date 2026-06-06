@@ -31,7 +31,12 @@ if (NOT TARGET Detour)
     recastnavigation
     GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git
     GIT_TAG v1.6.0
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE
   )
+  # Use a persistent base directory for dependencies to avoid re-downloading
+  set(FETCHCONTENT_BASE_DIR "${CMAKE_SOURCE_DIR}/.deps" CACHE PATH "Base directory for FetchContent dependencies")
+  set(FETCHCONTENT_QUIET OFF)
   FetchContent_MakeAvailable(recastnavigation)
 endif()
 
@@ -43,6 +48,8 @@ if (BUILD_BIN_VISUALIZER)
     raylib
     GIT_REPOSITORY https://github.com/raysan5/raylib.git
     GIT_TAG 5.5
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE
   )
   FetchContent_MakeAvailable(raylib)
 endif()
@@ -52,6 +59,8 @@ if (BUILD_UNIT_TESTS)
     Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
     GIT_TAG v3.6.0
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE
   )
   FetchContent_MakeAvailable(Catch2)
 endif()
@@ -111,13 +120,19 @@ if (BUILD_BIN_CONVERT)
     src/conversion/generation/navmesh_generation_common.cpp
     src/conversion/generation/navmesh_generation_monolithic.cpp
     src/conversion/generation/navmesh_generation_tiled.cpp
-    src/conversion/obj_preprocessing.cpp
+    src/conversion/preprocessing/obj_preprocessing.cpp
+    src/conversion/postprocessing/navmesh_postprocessing.cpp
   )
   target_include_directories(vanav_convert PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/conversion
+    ${CMAKE_SOURCE_DIR}/src/debugging
   )
-  target_link_libraries(vanav_convert PRIVATE Recast Detour vanav_navmesh_core)
+  target_link_libraries(vanav_convert PRIVATE Recast Detour vanav_navmesh_core vanav_navmesh_debug)
+  if (EXISTS ${SQLITE3_LIBRARY})
+    target_link_libraries(vanav_convert PRIVATE ${SQLITE3_LIBRARY})
+    target_compile_definitions(vanav_convert PRIVATE VANAV_CONVERT_HAS_SQLITE=1)
+  endif()
   target_compile_options(vanav_convert PRIVATE ${WARN_FLAGS})
 endif()
 
@@ -165,6 +180,18 @@ if (BUILD_BIN_VISUALIZER)
   )
   target_link_libraries(vanav_viewer PRIVATE Detour raylib vanav_zone_router vanav_navmesh_debug)
   target_compile_options(vanav_viewer PRIVATE ${WARN_FLAGS})
+
+  add_executable(vanav_extract_verts
+    src/utilities/extract_verts_from_navmesh.cpp
+  )
+  target_include_directories(vanav_extract_verts PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/pathfinding
+    ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
+    ${CMAKE_SOURCE_DIR}/src/conversion
+  )
+  target_link_libraries(vanav_extract_verts PRIVATE Detour vanav_zone_router)
+  target_compile_options(vanav_extract_verts PRIVATE ${WARN_FLAGS})
 endif()
 
 if (BUILD_UNIT_TESTS)
@@ -181,7 +208,7 @@ if (BUILD_UNIT_TESTS)
     ${CMAKE_SOURCE_DIR}/src/pathfinding
     ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
   )
-  target_link_libraries(vanav_tests PRIVATE
+  target_link_libraries(vanav_tests PRIVATE Recast 
     Detour
     Catch2::Catch2WithMain
     vanav_navmesh_core

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -76,6 +77,14 @@ static std::uint64_t MakeEdgeKey(int a, int b)
 static std::vector<int> BuildWeldMap(const ObjMesh& mesh, float tolerance)
 {
     const int nVerts = static_cast<int>(mesh.verts.size() / 3);
+
+    // Tolerance <= 0 means no welding: return an identity map.
+    if (tolerance <= 0.0f) {
+        std::vector<int> identity(static_cast<std::size_t>(nVerts));
+        std::iota(identity.begin(), identity.end(), 0);
+        return identity;
+    }
+
     const float invTol = 1.0f / tolerance;
 
     std::vector<int> weldMap(static_cast<std::size_t>(nVerts), -1);
@@ -223,6 +232,17 @@ EdgeWeldStats WeldShortEdges(ObjMesh& mesh, float tolerance)
     return stats;
 }
 
+// ── TransformMeshRx180 ────────────────────────────────────────────────────────
+
+void TransformMeshRx180(ObjMesh& mesh)
+{
+    const int nVerts = static_cast<int>(mesh.verts.size()) / 3;
+    for (int i = 0; i < nVerts; ++i) {
+        mesh.verts[i * 3 + 1] = -mesh.verts[i * 3 + 1];  // y → -y
+        mesh.verts[i * 3 + 2] = -mesh.verts[i * 3 + 2];  // z → -z
+    }
+}
+
 // ── NormalizeWinding ──────────────────────────────────────────────────────────
 
 int NormalizeWinding(ObjMesh& mesh)
@@ -339,6 +359,155 @@ ComponentPruneStats PruneSmallDisconnectedComponents(ObjMesh& mesh,
             ++stats.keptComponents;
             stats.keptTris += sz;
             for (const int t : components[i]) keepTri[t] = 1;
+        } else {
+            ++stats.prunedComponents;
+            stats.prunedTris += sz;
+        }
+    }
+
+    if (stats.prunedTris == 0) return stats;
+
+    // Compact vertex and index arrays.
+    const int nVerts = static_cast<int>(mesh.verts.size() / 3);
+    std::vector<int>   vertexMap(static_cast<std::size_t>(nVerts), -1);
+    std::vector<float> newVerts;
+    std::vector<int>   newTris;
+    newVerts.reserve(static_cast<std::size_t>(nVerts) * 3);
+    newTris.reserve(static_cast<std::size_t>(stats.keptTris) * 3);
+
+    for (int t = 0; t < nTris; ++t) {
+        if (!keepTri[t]) continue;
+        for (int c = 0; c < 3; ++c) {
+            const int old = mesh.tris[t * 3 + c];
+            int& neo       = vertexMap[old];
+            if (neo < 0) {
+                neo = static_cast<int>(newVerts.size() / 3);
+                newVerts.push_back(mesh.verts[old * 3 + 0]);
+                newVerts.push_back(mesh.verts[old * 3 + 1]);
+                newVerts.push_back(mesh.verts[old * 3 + 2]);
+            }
+            newTris.push_back(neo);
+        }
+    }
+
+    mesh.verts = std::move(newVerts);
+    mesh.tris  = std::move(newTris);
+    return stats;
+}
+
+// ── PruneDeadDisconnectedComponents ──────────────────────────────────────────
+
+ComponentPruneStats PruneDeadDisconnectedComponents(
+    ObjMesh&                                 mesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    float                                    snapRadius)
+{
+    ComponentPruneStats stats{};
+    if (anchors.empty()) return stats;
+
+    const int nTris = static_cast<int>(mesh.tris.size()) / 3;
+    if (nTris == 0) return stats;
+
+    // Build edge → triangle adjacency for BFS (same as PruneSmallDisconnectedComponents).
+    std::unordered_map<std::uint64_t, std::vector<int>> edgeToTris;
+    edgeToTris.reserve(static_cast<std::size_t>(nTris) * 3);
+    for (int t = 0; t < nTris; ++t) {
+        const int i0 = mesh.tris[t * 3 + 0];
+        const int i1 = mesh.tris[t * 3 + 1];
+        const int i2 = mesh.tris[t * 3 + 2];
+        edgeToTris[MakeEdgeKey(i0, i1)].push_back(t);
+        edgeToTris[MakeEdgeKey(i1, i2)].push_back(t);
+        edgeToTris[MakeEdgeKey(i2, i0)].push_back(t);
+    }
+
+    // BFS to label components.
+    std::vector<char>             visited(static_cast<std::size_t>(nTris), 0);
+    std::vector<std::vector<int>> components;
+
+    for (int start = 0; start < nTris; ++start) {
+        if (visited[start]) continue;
+        std::vector<int> component;
+        component.push_back(start);
+        visited[start] = 1;
+        for (std::size_t cursor = 0; cursor < component.size(); ++cursor) {
+            const int t  = component[cursor];
+            const int i0 = mesh.tris[t * 3 + 0];
+            const int i1 = mesh.tris[t * 3 + 1];
+            const int i2 = mesh.tris[t * 3 + 2];
+            const std::uint64_t edges[3] = {
+                MakeEdgeKey(i0, i1), MakeEdgeKey(i1, i2), MakeEdgeKey(i2, i0),
+            };
+            for (const std::uint64_t edge : edges) {
+                const auto it = edgeToTris.find(edge);
+                if (it == edgeToTris.end()) continue;
+                for (const int nb : it->second) {
+                    if (visited[nb]) continue;
+                    visited[nb] = 1;
+                    component.push_back(nb);
+                }
+            }
+        }
+        components.push_back(std::move(component));
+    }
+
+    stats.totalComponents = static_cast<int>(components.size());
+
+    // Always keep the largest component.
+    int largestIdx  = 0;
+    int largestSize = 0;
+    for (int i = 0; i < static_cast<int>(components.size()); ++i) {
+        if (static_cast<int>(components[i].size()) > largestSize) {
+            largestSize = static_cast<int>(components[i].size());
+            largestIdx  = i;
+        }
+    }
+
+    // For each component, check whether any triangle vertex is within snapRadius
+    // of any anchor.  Checking vertices (not centroids) means zone-line and NPC
+    // positions that land on or near an edge will reliably match.
+    const float snapSq = snapRadius * snapRadius;
+
+    // Build a deduplicated vertex set per component rather than iterating every
+    // anchor × every vertex — collect unique vertex indices first.
+    std::vector<bool> compLive(components.size(), false);
+    compLive[static_cast<std::size_t>(largestIdx)] = true;
+
+    for (std::size_t ci = 0; ci < components.size(); ++ci) {
+        if (compLive[ci]) continue;
+
+        // Collect unique vertex indices for this component.
+        std::unordered_set<int> vertSet;
+        for (const int t : components[ci]) {
+            vertSet.insert(mesh.tris[t * 3 + 0]);
+            vertSet.insert(mesh.tris[t * 3 + 1]);
+            vertSet.insert(mesh.tris[t * 3 + 2]);
+        }
+
+        for (const int vi : vertSet) {
+            const float wx = mesh.verts[vi * 3 + 0];
+            const float wy = mesh.verts[vi * 3 + 1];
+            const float wz = mesh.verts[vi * 3 + 2];
+            for (const auto& a : anchors) {
+                const float dx = a[0] - wx;
+                const float dy = a[1] - wy;
+                const float dz = a[2] - wz;
+                if (dx * dx + dy * dy + dz * dz <= snapSq) {
+                    compLive[ci] = true;
+                    break;
+                }
+            }
+            if (compLive[ci]) break;
+        }
+    }
+
+    // Mark which triangles to keep.
+    std::vector<char> keepTri(static_cast<std::size_t>(nTris), 0);
+    for (std::size_t ci = 0; ci < components.size(); ++ci) {
+        const int sz = static_cast<int>(components[ci].size());
+        if (compLive[ci]) {
+            ++stats.keptComponents;
+            stats.keptTris += sz;
+            for (const int t : components[ci]) keepTri[t] = 1;
         } else {
             ++stats.prunedComponents;
             stats.prunedTris += sz;

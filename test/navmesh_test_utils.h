@@ -20,48 +20,61 @@ inline std::vector<TestWaypoint> QueryPath(const dtNavMesh* nav,
     static constexpr int   kMaxSearchNodes = 16384;
     static constexpr int   kMaxPolys      = 512;
     static constexpr int   kMaxStraight   = 512;
-    static constexpr float kHalfExtents[3] = {10.0f, 25.0f, 10.0f};
+    static constexpr float kHalfExtentsCandidates[][3] = {
+        {10.0f, 25.0f, 10.0f},
+        {20.0f, 80.0f, 20.0f},
+        {40.0f, 200.0f, 40.0f},
+    };
 
     dtNavMeshQuery* q = dtAllocNavMeshQuery();
     if (!q) return {};
     if (dtStatusFailed(q->init(nav, kMaxSearchNodes))) { dtFreeNavMeshQuery(q); return {}; }
 
     dtQueryFilter filter;
-    dtPolyRef startRef = 0, endRef = 0;
-    float snappedStart[3], snappedEnd[3];
+    for (const float (&halfExtents)[3] : kHalfExtentsCandidates) {
+        dtPolyRef startRef = 0, endRef = 0;
+        float snappedStart[3], snappedEnd[3];
 
-    if (dtStatusFailed(q->findNearestPoly(from, kHalfExtents, &filter,
-                                          &startRef, snappedStart))
-            || startRef == 0) {
-        dtFreeNavMeshQuery(q); return {};
-    }
-    if (dtStatusFailed(q->findNearestPoly(to, kHalfExtents, &filter,
-                                          &endRef, snappedEnd))
-            || endRef == 0) {
-        dtFreeNavMeshQuery(q); return {};
+        if (dtStatusFailed(q->findNearestPoly(from, halfExtents, &filter,
+                                              &startRef, snappedStart))
+                || startRef == 0) {
+            continue;
+        }
+        if (dtStatusFailed(q->findNearestPoly(to, halfExtents, &filter,
+                                              &endRef, snappedEnd))
+                || endRef == 0) {
+            continue;
+        }
+
+        dtPolyRef polys[kMaxPolys];
+        int polyCount = 0;
+        if (dtStatusFailed(q->findPath(startRef, endRef, snappedStart, snappedEnd,
+                                       &filter, polys, &polyCount, kMaxPolys))
+                || polyCount == 0
+                || polys[polyCount - 1] != endRef) {
+            continue;
+        }
+
+        float            straightPath[kMaxStraight * 3];
+        unsigned char    straightFlags[kMaxStraight];
+        dtPolyRef        straightRefs[kMaxStraight];
+        int              straightCount = 0;
+        q->findStraightPath(snappedStart, snappedEnd, polys, polyCount,
+                            straightPath, straightFlags, straightRefs,
+                            &straightCount, kMaxStraight);
+
+        if (straightCount <= 0) {
+            continue;
+        }
+
+        dtFreeNavMeshQuery(q);
+        std::vector<TestWaypoint> result;
+        result.reserve(static_cast<std::size_t>(straightCount));
+        for (int i = 0; i < straightCount; ++i)
+            result.push_back({straightPath[i*3], straightPath[i*3+1], straightPath[i*3+2]});
+        return result;
     }
 
-    dtPolyRef polys[kMaxPolys];
-    int polyCount = 0;
-    if (dtStatusFailed(q->findPath(startRef, endRef, snappedStart, snappedEnd,
-                                   &filter, polys, &polyCount, kMaxPolys))
-            || polyCount == 0
-            || polys[polyCount - 1] != endRef) {
-        dtFreeNavMeshQuery(q); return {};
-    }
-
-    float            straightPath[kMaxStraight * 3];
-    unsigned char    straightFlags[kMaxStraight];
-    dtPolyRef        straightRefs[kMaxStraight];
-    int              straightCount = 0;
-    q->findStraightPath(snappedStart, snappedEnd, polys, polyCount,
-                        straightPath, straightFlags, straightRefs,
-                        &straightCount, kMaxStraight);
     dtFreeNavMeshQuery(q);
-
-    std::vector<TestWaypoint> result;
-    result.reserve(static_cast<std::size_t>(straightCount));
-    for (int i = 0; i < straightCount; ++i)
-        result.push_back({straightPath[i*3], straightPath[i*3+1], straightPath[i*3+2]});
-    return result;
+    return {};
 }

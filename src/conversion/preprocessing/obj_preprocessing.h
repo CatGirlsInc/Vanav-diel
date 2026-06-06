@@ -1,6 +1,9 @@
 #pragma once
 
-#include "mesh_io.h"
+#include "../mesh_io.h"
+
+#include <array>
+#include <vector>
 
 // ── Vertex welding ────────────────────────────────────────────────────────────
 
@@ -38,6 +41,12 @@ struct EdgeWeldStats {
 // A tolerance of 0 disables this step.
 EdgeWeldStats WeldShortEdges(ObjMesh& mesh, float tolerance = 0.0f);
 
+// ── Coordinate transforms ────────────────────────────────────────────────────
+
+// Applies Rx(180°) to every vertex in the mesh (y→-y, z→-z), converting
+// between FFXI Y-down (Direct3D) and standard Y-up (Recast) coordinate spaces.
+void TransformMeshRx180(ObjMesh& mesh);
+
 // ── Winding normalization ─────────────────────────────────────────────────────
 
 // Flips individual triangles whose XZ-plane normal component (Y in game space)
@@ -63,3 +72,14 @@ struct ComponentPruneStats {
 // Compacts the vertex and index arrays in-place.
 ComponentPruneStats PruneSmallDisconnectedComponents(ObjMesh& mesh,
                                                      int minComponentTris);
+
+// Removes disconnected triangle components that have no vertex within
+// `snapRadius` of any position in `anchors`.  Intended to strip floating
+// geometry islands (walls, ledges, etc.) that have neither zone-line
+// boundaries nor NPCs on them, before Recast voxelizes the mesh.
+// The largest component is always kept regardless of anchor coverage.
+// Call WeldVertices before this so edge adjacency is consistent.
+ComponentPruneStats PruneDeadDisconnectedComponents(
+    ObjMesh&                                 mesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    float                                    snapRadius);

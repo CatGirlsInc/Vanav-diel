@@ -23,6 +23,7 @@ struct AppArgs {
     bool debugPath  = false;
     bool worldQuery = false;
     bool fileOutput = false; // print/write Lua-table friendly waypoint payloads
+    bool flipYZ     = true;  // zone-transition coords are in FFXI-native space; flip to Y-up
     bool hasFrom    = false;
     bool hasTo      = false;
     float fromPos[3] = {};

@@ -301,6 +301,8 @@ void PrintUsage(const char* exeName) {
         << "  --query              CLI path query: print waypoints, no 3D window\n\n"
         << "  --debug-path         Print snapped points, corridor poly refs, and straight-path segment deltas\n"
         << "  --file               Lua-table output for waypoint payloads (with return wrapper)\n\n"
+        << "  --no-flip-yz         Zone-transition positions are already in Y-up space;\n"
+        << "                       skip the default Rx(180\u00b0) coord flip\n"
         << "  --world-route        World route query using zone_graph.db\n"
         << "  --start-name <name>  Start NPC / anchor name\n"
         << "  --end-name <name>    End NPC / anchor name\n\n"
@@ -353,6 +355,8 @@ AppArgs ParseArgs(int argc, char** argv) {
             } else {
                 std::cerr << "Failed to parse --to value: " << argv[i] << '\n';
             }
+        } else if (arg == "--no-flip-yz") {
+            args.flipYZ = false;
         } else if (arg[0] != '-') {
             args.zonePath = arg;
         }

@@ -45,7 +45,10 @@ bool ComputeBounds(const std::vector<Triangle>& triangles, Vector3* outMin, Vect
 std::vector<ZoneEntry> ScanZoneDir(const std::filesystem::path& dir);
 
 // Loads zone transition records from a _connections.json file adjacent to zoneBinPath.
-std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zoneBinPath);
+// When flipYZ is true (the default), applies Rx(180°) (y→-y, z→-z) to all positions
+// so they match navmeshes built from raw FFXI-native OBJs with the default flip.
+std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zoneBinPath,
+                                                bool flipYZ = true);
 
 // ─── 3D visualization modality ─────────────────────────────────────────────────
 //

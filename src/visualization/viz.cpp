@@ -231,7 +231,8 @@ std::vector<ZoneEntry> ScanZoneDir(const std::filesystem::path& dir) {
     return zones;
 }
 
-std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zoneBinPath) {
+std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zoneBinPath,
+                                                bool flipYZ) {
     std::vector<ZoneTransition> out;
     const std::filesystem::path jsonPath = GuessConnectionsPath(zoneBinPath);
     if (jsonPath.empty()) return out;
@@ -257,8 +258,13 @@ std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zon
         }
 
         ZoneTransition t{};
-        t.from = {from->x, from->y, from->z};
-        t.to = {to->x, to->y, to->z};
+        if (flipYZ) {
+            t.from = {from->x, -from->y, -from->z};
+            t.to   = {to->x,   -to->y,   -to->z};
+        } else {
+            t.from = {from->x, from->y, from->z};
+            t.to   = {to->x,   to->y,   to->z};
+        }
         t.toZoneName = ParseJsonStringFieldAfter(content, "\"to_zone_name\":", toKey);
         out.push_back(t);
         pos = toKey + 7;
@@ -342,7 +348,7 @@ int RunVizMode(
         if (hasEnd) endLabel = debugnav::LabelPointOnNavMesh(curMesh, connectivity, endPos);
         gapDiagnosis.reset();
     }
-    std::vector<ZoneTransition> transitions = LoadZoneTransitions(zonePath);
+    std::vector<ZoneTransition> transitions = LoadZoneTransitions(zonePath, args.flipYZ);
 
     // ── Zone-loading helper ────────────────────────────────────────────────────
     auto LoadZone = [&](int idx) -> bool {
@@ -370,7 +376,7 @@ int RunVizMode(
         endLabel.reset();
         gapDiagnosis.reset();
         path.clear();
-        transitions    = LoadZoneTransitions(zones[idx].path);
+        transitions    = LoadZoneTransitions(zones[idx].path, args.flipYZ);
         currentZoneIdx = idx;
         return true;
     };
@@ -382,6 +388,7 @@ int RunVizMode(
     InputMode   inputMode    = InputMode::Fly;
     PlaceAction placeAction  = PlaceAction::None;
     bool        drawWireframe = false;
+    bool        showSolidEdges = false;
     bool        showTransitions = false;
     bool        showAxes = true;
     bool        colorByComponent = false;
@@ -432,6 +439,7 @@ int RunVizMode(
             Vector3 rotation = { md.x * kMouseSens, md.y * kMouseSens, 0.0f };
             UpdateCameraPro(&camera, move, rotation, -GetMouseWheelMove() * kScrollSens);
             if (IsKeyPressed(KEY_TAB)) drawWireframe = !drawWireframe;
+            if (IsKeyPressed(KEY_H)) showSolidEdges = !showSolidEdges;
             if (IsKeyPressed(KEY_B)) showTransitions = !showTransitions;
             if (IsKeyPressed(KEY_G)) showAxes = !showAxes;
             if (IsKeyPressed(KEY_V)) colorByComponent = !colorByComponent;
@@ -457,6 +465,7 @@ int RunVizMode(
                 gapDiagnosis.reset();
             }
             if (IsKeyPressed(KEY_TAB)) drawWireframe = !drawWireframe;
+            if (IsKeyPressed(KEY_H)) showSolidEdges = !showSolidEdges;
             if (IsKeyPressed(KEY_B)) showTransitions = !showTransitions;
             if (IsKeyPressed(KEY_G)) showAxes = !showAxes;
             if (IsKeyPressed(KEY_V)) colorByComponent = !colorByComponent;
@@ -556,6 +565,17 @@ int RunVizMode(
                     ? ComponentColorForId(tri.componentId)
                     : Color{80, 190, 120, 255};
                 DrawTriangle3D(tri.a, tri.b, tri.c, c);
+                // Draw reverse winding too so transformed meshes remain visible
+                // regardless of face orientation state.
+                DrawTriangle3D(tri.a, tri.c, tri.b, c);
+            }
+
+            if (showSolidEdges) {
+                for (const Triangle& tri : navTriangles) {
+                    DrawLine3D(tri.a, tri.b, Color{240, 240, 255, 220});
+                    DrawLine3D(tri.b, tri.c, Color{240, 240, 255, 220});
+                    DrawLine3D(tri.c, tri.a, Color{240, 240, 255, 220});
+                }
             }
         } else {
             for (const Triangle& tri : navTriangles) {
@@ -689,10 +709,10 @@ int RunVizMode(
         }
 
         if (inputMode == InputMode::Fly) {
-            DrawText("WASD+mouse: fly  |  TAB: wireframe  |  B: boundaries  |  G: axes  |  F: UI mode",
+            DrawText("WASD+mouse: fly  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  G: axes  |  F: UI mode",
                      kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255}); hudY += kLineH;
         } else {
-            DrawText("F/ESC: fly mode  |  TAB: wireframe  |  B: boundaries  |  G: axes  |  C: clear path",
+            DrawText("F/ESC: fly mode  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  G: axes  |  C: clear path",
                      kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255}); hudY += kLineH;
             DrawText("S: place start   |  E: place end   |  V: component colors",
                      kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255});
