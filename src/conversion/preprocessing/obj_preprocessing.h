@@ -83,3 +83,14 @@ ComponentPruneStats PruneDeadDisconnectedComponents(
     ObjMesh&                                 mesh,
     const std::vector<std::array<float, 3>>& anchors,
     float                                    snapRadius);
+
+// Variant of dead-component pruning for chunked/tiled workflows.
+// A component is only eligible for pruning when its XZ bounds fit entirely
+// within a single generation window of size windowSize. Components spanning
+// multiple windows are preserved for a later global pass.
+ComponentPruneStats PruneDeadDisconnectedComponentsWindowed(
+    ObjMesh&                                 mesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    float                                    snapRadius,
+    float                                    windowSize,
+    float                                    windowMargin);

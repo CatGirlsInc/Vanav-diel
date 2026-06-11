@@ -7,24 +7,19 @@
 #include <iostream>
 #include <string>
 
-namespace {
-
-bool ParseVec3Strict(const std::string& s, float out[3]) {
-    return ParseVec3(s, out);
-}
-
-bool LoadMesh(const std::filesystem::path& meshPath, dtNavMesh** outNavMesh) {
-    return BuildNavMeshFromFfxiBin(meshPath, outNavMesh);
-}
-
-} // namespace
-
 int main(int argc, char** argv) {
+    const auto parseVec3 = [](const std::string& s, float out[3]) {
+        return ParseVec3(s, out);
+    };
+    const auto loadMesh = [](const std::filesystem::path& meshPath, dtNavMesh** outNavMesh) {
+        return BuildNavMeshFromFfxiBin(meshPath, outNavMesh);
+    };
+
     debugtool::DebugArgs args;
-    if (!debugtool::ParseDebugArgs(argc, argv, "zone.bin", ParseVec3Strict, &args, std::cerr)) {
+    if (!debugtool::ParseDebugArgs(argc, argv, "zone.bin", parseVec3, &args, std::cerr)) {
         debugtool::PrintDebugUsage(argv[0], "zone.bin", std::cout);
         return 1;
     }
 
-    return debugtool::RunDebugTool(args, LoadMesh, std::cout, std::cerr);
+    return debugtool::RunDebugTool(args, loadMesh, std::cout, std::cerr);
 }

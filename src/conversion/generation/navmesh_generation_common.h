@@ -57,6 +57,10 @@ struct BuildConfig {
     int tileSizeCells   = 64;
     int maxTiles        = 4096;
     int maxPolysPerTile = 4096;
+    // When true, do not increase cell size via monolithic fallback ladder.
+    // This keeps tunnel detail by enforcing the requested cs, but conversion
+    // may fail if that cs cannot produce an acceptable mesh.
+    bool lockCellSize = false;
 
     // ─── Dead component pruning ──────────────────────────────────────────────
     // When enabled, navmesh components (connected polygon islands) that have no

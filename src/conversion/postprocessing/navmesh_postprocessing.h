@@ -24,6 +24,16 @@ DeadComponentPruneStats PruneDeadNavMeshComponents(
     const float                               extents[3],
     int                                       minKeepPolys = 0);
 
+// Variant for tiled generation: only prunes components that are safely inside
+// the overall tileset bounds, preserving anything that touches the outer edge
+// by edgeMargin world units.
+DeadComponentPruneStats PruneDeadNavMeshComponentsSafeInterior(
+    const dtNavMesh*                          navMesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    const float                               extents[3],
+    int                                       minKeepPolys,
+    float                                     edgeMargin);
+
 // Re-voxelizes an already-built navmesh by extracting its surface into an OBJ
 // mesh and rebuilding the navmesh in-process (no external helper binary).
 bool RevoxelizeNavMesh(const dtNavMesh* inputNavMesh,

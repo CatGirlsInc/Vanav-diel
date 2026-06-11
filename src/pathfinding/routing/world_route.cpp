@@ -72,6 +72,49 @@ constexpr std::uint32_t kFfxiMeshSetVersion = 1;
 
 namespace {
 
+bool FindNearestPolyPreferFloor(dtNavMeshQuery*      query,
+                                const dtQueryFilter& filter,
+                                const float*         point,
+                                const float          halfExtents[3],
+                                dtPolyRef*           outRef,
+                                float                outSnapped[3]) {
+    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
+    const float maxHorizDistSq =
+        halfExtents[0] * halfExtents[0] + halfExtents[2] * halfExtents[2];
+
+    bool found = false;
+    float best[3] = {0.0f, 0.0f, 0.0f};
+    dtPolyRef bestRef = 0;
+    for (const float yOff : kProbeYOffset) {
+        const float probe[3] = {point[0], point[1] + yOff, point[2]};
+        dtPolyRef ref = 0;
+        float snapped[3] = {0.0f, 0.0f, 0.0f};
+        const dtStatus st =
+            query->findNearestPoly(probe, halfExtents, &filter, &ref, snapped);
+        if (dtStatusFailed(st) || ref == 0) continue;
+
+        const float dx = snapped[0] - point[0];
+        const float dz = snapped[2] - point[2];
+        const float horizDistSq = dx * dx + dz * dz;
+        if (horizDistSq > maxHorizDistSq) continue;
+
+        if (!found || snapped[1] < best[1]) {
+            found = true;
+            bestRef = ref;
+            best[0] = snapped[0];
+            best[1] = snapped[1];
+            best[2] = snapped[2];
+        }
+    }
+
+    if (!found) return false;
+    *outRef = bestRef;
+    outSnapped[0] = best[0];
+    outSnapped[1] = best[1];
+    outSnapped[2] = best[2];
+    return true;
+}
+
 std::string NormalizeLabel(const std::string& text) {
     std::string out;
     out.reserve(text.size());
@@ -297,14 +340,14 @@ std::vector<PathWaypoint> ComputePath(
         float snappedStart[3];
         float snappedEnd[3];
 
-        status = query->findNearestPoly(startPos, halfExtents, &filter, &startRef, snappedStart);
-        if (dtStatusFailed(status) || startRef == 0) {
+        if (!FindNearestPolyPreferFloor(query, filter, startPos, halfExtents,
+                                        &startRef, snappedStart)) {
             dtFreeNavMeshQuery(query);
             continue;
         }
 
-        status = query->findNearestPoly(endPos, halfExtents, &filter, &endRef, snappedEnd);
-        if (dtStatusFailed(status) || endRef == 0) {
+        if (!FindNearestPolyPreferFloor(query, filter, endPos, halfExtents,
+                                        &endRef, snappedEnd)) {
             dtFreeNavMeshQuery(query);
             continue;
         }

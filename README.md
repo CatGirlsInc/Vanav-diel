@@ -18,6 +18,12 @@ cmake --build build -j
 - `BUILD_UNIT_TESTS` – unit tests (default: ON)
 - `VANAV_MSET_DIR` – path to navmesh directory (default: ./MSETs)
 
+Useful `vanav_convert` runtime options:
+
+- `--prune-unanchored-components` – prune disconnected navmesh components that have neither zone-line boundaries nor NPC anchors
+- `--npc-db <path>` – SQLite `zone_graph.db` path for NPC anchor loading (defaults to `./zone_graph.db` when pruning is enabled and file exists)
+- `--lock-cs` – keep the requested `--cs` and disable automatic cell-size fallback to coarser values
+
 Example:
 
 ```bash
@@ -41,20 +47,20 @@ Conversion code is split by stage:
 
 ### --flip-yz: Coordinate Frame Transformation
 
-Convert FFXI's Z-up coordinate system to Recast's Y-up space:
+`vanav_convert` applies this transform by default to convert FFXI's Z-up coordinate system to Recast's Y-up space:
 
 ```bash
-./vanav_convert --flip-yz zone.obj zone.bin
+./vanav_convert zone.obj zone.bin
 ```
 
 Applies Rx(180°) rotation (Y→-Y, Z→-Z) to OBJ geometry before voxelization.
 
 ### --revoxelize: Optimal Pathfinding
 
-When used with `--flip-yz`, re-voxelizes the transformed navmesh surface in-process (inside `vanav_convert`) for optimal paths:
+When used with the default transform, `--revoxelize` re-voxelizes the transformed navmesh surface in-process (inside `vanav_convert`) for optimal paths:
 
 ```bash
-./vanav_convert --flip-yz --revoxelize zone.obj zone.bin
+./vanav_convert --revoxelize zone.obj zone.bin
 ```
 
 **Why This Matters:** Recast's voxelization is axis-sensitive—the portal topology changes when geometry orientation changes relative to the voxel grid. Re-voxelizing in the rotated frame ensures pathfinding uses the intended portal topology.

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -105,7 +106,7 @@ static constexpr int kSqlReadonly = 0x00000001;
 // canon name (= OBJ filename stem, e.g. "abyssea_uleguerand").
 // Called once from main() so that no worker thread ever opens the DB.
 static std::shared_ptr<const std::unordered_map<std::string, std::vector<std::array<float, 3>>>>
-LoadAllNpcAnchorsByCanon(const std::filesystem::path& dbPath)
+LoadAllNpcAnchorsByCanon(const std::filesystem::path& dbPath, bool flipYZ)
 {
     auto map = std::make_shared<std::unordered_map<std::string, std::vector<std::array<float, 3>>>>();
     if (dbPath.empty()) return map;
@@ -122,11 +123,16 @@ LoadAllNpcAnchorsByCanon(const std::filesystem::path& dbPath)
         while (sqlite3_step(stmt) == kSqlRow) {
             const auto* canon = sqlite3_column_text(stmt, 0);
             if (!canon) continue;
-            (*map)[reinterpret_cast<const char*>(canon)].push_back({
+            std::array<float, 3> p = {
                 static_cast<float>(sqlite3_column_double(stmt, 1)),
                 static_cast<float>(sqlite3_column_double(stmt, 2)),
                 static_cast<float>(sqlite3_column_double(stmt, 3)),
-            });
+            };
+            if (flipYZ) {
+                p[1] = -p[1];
+                p[2] = -p[2];
+            }
+            (*map)[reinterpret_cast<const char*>(canon)].push_back(p);
         }
         sqlite3_finalize(stmt);
     }
@@ -208,6 +214,31 @@ static void DumpNavStage(const BuildConfig& cfg,
     } else {
         std::cerr << "  [debug dump] failed to write " << outPath << "\n";
     }
+}
+
+static int CountActiveNavPolys(const dtNavMesh* navMesh)
+{
+    if (!navMesh) return 0;
+    int polys = 0;
+    const int maxTiles = navMesh->getMaxTiles();
+    for (int ti = 0; ti < maxTiles; ++ti) {
+        const dtMeshTile* tile = navMesh->getTile(ti);
+        if (!tile || !tile->header) continue;
+        for (int pi = 0; pi < tile->header->polyCount; ++pi) {
+            const dtPoly* poly = &tile->polys[pi];
+            if (poly->flags == 0 || poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION) continue;
+            ++polys;
+        }
+    }
+    return polys;
+}
+
+static int ComputeAdaptiveDeadPruneMinKeepPolys(int totalPolys, int baseMinKeepPolys)
+{
+    // Large tiled maps can naturally fragment. Keep a small percentage of
+    // medium components to avoid tile-shaped voids while still dropping noise.
+    const int adaptiveBySize = std::max(0, totalPolys / 200); // 0.5%
+    return std::max(baseMinKeepPolys, adaptiveBySize);
 }
 
 // ---- Single-file conversion ------------------------------------------------
@@ -303,7 +334,14 @@ static bool ConvertFile(const std::filesystem::path& objPath,
     int usedMinNavComponentPolys = cfg.minNavComponentPolys;
     bool usedTiledFallback = false;
 
-    const float fallbackSizes[] = {cfg.cs, 0.45f, 0.50f, 0.55f, 0.60f};
+    std::vector<float> fallbackSizes;
+    fallbackSizes.push_back(cfg.cs);
+    if (!cfg.lockCellSize) {
+        for (const float alt : {0.45f, 0.50f, 0.55f, 0.60f}) {
+            if (std::fabs(alt - cfg.cs) > 1e-6f) fallbackSizes.push_back(alt);
+        }
+    }
+
     for (const float cs : fallbackSizes) {
         const auto pruneThresholds =
             BuildNavComponentPruneThresholds(cfg.minNavComponentPolys);
@@ -421,16 +459,20 @@ static bool ConvertFile(const std::filesystem::path& objPath,
     if (cfg.pruneDeadComponents && !cfg.deadPruneAnchors.empty()) {
         const float r = cfg.deadPruneSnapRadius;
         const float extents[3] = {r, r * 3.0f, r};
+        const int totalPolys = CountActiveNavPolys(navMesh);
+        const int minKeepPolys = ComputeAdaptiveDeadPruneMinKeepPolys(
+            totalPolys, cfg.deadPruneMinKeepPolys);
         const DeadComponentPruneStats dps =
             PruneDeadNavMeshComponents(navMesh, cfg.deadPruneAnchors, extents,
-                                       cfg.deadPruneMinKeepPolys);
+                                       minKeepPolys);
         if (dps.totalComponents > 0) {
             std::cerr << "  [dead navmesh prune] kept " << dps.keptPolys
                       << " polys across " << dps.keptComponents << "/"
                       << dps.totalComponents << " components"
                       << " (pruned=" << dps.prunedPolys << " polys in "
                       << dps.prunedComponents << " components"
-                      << ", snapRadius=" << r << ")\n";
+                      << ", snapRadius=" << r
+                      << ", minKeepPolys=" << minKeepPolys << ")\n";
         }
     }
 
@@ -485,8 +527,14 @@ static void PrintUsage(const char* exe)
         << "  --max-tiles <n>         Reserved for future tuning    (default 4096)\n"
         << "  --max-polys-per-tile <n>\n"
         << "                          Tiled fallback max polys/tile (default 4096)\n"
+        << "  --lock-cs               Keep requested --cs only; disable automatic\n"
+        << "                          cell-size fallback ladder (0.45/0.50/...)\n"
         << "  --prune-dead-components Remove navmesh components that have no zone-\n"
         << "                          line boundary or NPC anchor nearby (default off)\n"
+        << "  --prune-unanchored-components\n"
+        << "                          Alias for --prune-dead-components. Also\n"
+        << "                          auto-uses ./zone_graph.db for NPC anchors\n"
+        << "                          when present and --npc-db is not set.\n"
         << "  --dead-prune-snap-radius <f>\n"
         << "                          Max 3-D distance from anchor to polygon\n"
         << "                          centroid for dead-component matching\n"
@@ -495,6 +543,9 @@ static void PrintUsage(const char* exe)
         << "                          Always keep components with >= n polys even\n"
         << "                          without a nearby anchor; 0 = only keep largest\n"
         << "                                                       (default 200)\n"
+        << "                          Note: dead-component pruning is post-generation\n"
+        << "                          only. Pre/window/online prune modes were\n"
+        << "                          removed to preserve fidelity.\n"
 #ifdef VANAV_CONVERT_HAS_SQLITE
         << "  --npc-db <path>         Path to zone_graph.db; adds NPC positions as\n"
         << "                          dead-component anchors (requires\n"
@@ -505,8 +556,6 @@ static void PrintUsage(const char* exe)
         << "                          OBJ is already in Y-up space.  Zone-line\n"
         << "                          anchor coords from _connections.json are\n"
         << "                          also transformed when flip-yz is active.\n"
-        << "  --flip-yz               No-op: Rx(180°) is now on by default.\n"
-        << "                          Kept for backward compatibility.\n"
         << "  --revoxelize            After the default flip-yz, extract the\n"
         << "                          transformed navmesh surface in-process and\n"
         << "                          re-voxelize it in the rotated coordinate\n"
@@ -649,8 +698,8 @@ int main(int argc, char** argv)
                 std::cerr << "--max-polys-per-tile must be >= 1\n";
                 return 1;
             }
-        } else if (a == "--flip-yz") {
-            // --flip-yz is now on by default; kept for backward compatibility
+        } else if (a == "--lock-cs") {
+            cfg.lockCellSize = true;
         } else if (a == "--no-flip-yz") {
             cfg.flipYZ = false;
         } else if (a == "--revoxelize") {
@@ -658,6 +707,8 @@ int main(int argc, char** argv)
         } else if (a == "--debug-dump-dir" && i + 1 < argc) {
             cfg.debugDumpDir = argv[++i];
         } else if (a == "--prune-dead-components") {
+            cfg.pruneDeadComponents = true;
+        } else if (a == "--prune-unanchored-components") {
             cfg.pruneDeadComponents = true;
         } else if (a == "--dead-prune-snap-radius" && i + 1 < argc) {
             cfg.deadPruneSnapRadius = std::stof(argv[++i]);
@@ -671,16 +722,14 @@ int main(int argc, char** argv)
                 std::cerr << "--dead-prune-min-keep-polys must be >= 0\n";
                 return 1;
             }
-        } else if (a == "--dead-prune-min-keep-polys" && i + 1 < argc) {
-            cfg.deadPruneMinKeepPolys = std::stoi(argv[++i]);
-            if (cfg.deadPruneMinKeepPolys < 0) {
-                std::cerr << "--dead-prune-min-keep-polys must be >= 0\n";
-                return 1;
-            }
 #ifdef VANAV_CONVERT_HAS_SQLITE
         } else if (a == "--npc-db" && i + 1 < argc) {
             cfg.npcDbPath = argv[++i];
 #endif
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "Unknown option: " << a << '\n';
+            PrintUsage(argv[0]);
+            return 1;
         } else if (arg1.empty()) {
             arg1 = a;
         } else if (arg2.empty()) {
@@ -701,12 +750,33 @@ int main(int argc, char** argv)
     }
 
 #ifdef VANAV_CONVERT_HAS_SQLITE
+    if (cfg.pruneDeadComponents && cfg.npcDbPath.empty()) {
+        const std::filesystem::path defaultNpcDb = "zone_graph.db";
+        std::error_code ec;
+        if (std::filesystem::exists(defaultNpcDb, ec)
+                && std::filesystem::is_regular_file(defaultNpcDb, ec)) {
+            cfg.npcDbPath = defaultNpcDb;
+            std::cerr << "[npc-db] using default NPC DB: "
+                      << cfg.npcDbPath.string() << "\n";
+        } else {
+            std::cerr
+                << "[npc-db] warning: no NPC DB found (set --npc-db <path>)"
+                << " — dead-component pruning will use zone-line anchors only\n";
+        }
+    }
+
     // Pre-load all NPC anchors once before spawning any threads.  This avoids
     // concurrent sqlite3_open_v2 calls which can fail on WAL-mode databases.
     if (cfg.pruneDeadComponents && !cfg.npcDbPath.empty()) {
-        cfg.allNpcAnchors = LoadAllNpcAnchorsByCanon(cfg.npcDbPath);
+        cfg.allNpcAnchors = LoadAllNpcAnchorsByCanon(cfg.npcDbPath, cfg.flipYZ);
         std::cerr << "[npc-db] pre-loaded NPC anchors for "
                   << cfg.allNpcAnchors->size() << " zone(s)\n";
+    }
+#else
+    if (cfg.pruneDeadComponents) {
+        std::cerr
+            << "[npc-db] warning: converter built without SQLite support; "
+            << "dead-component pruning will use zone-line anchors only\n";
     }
 #endif
 

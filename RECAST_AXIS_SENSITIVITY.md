@@ -94,7 +94,7 @@ Connections may require different portal sequences
 
 ### Why Post-Rotation Doesn't Fix This
 
-A post-generation transformation (`--flip-yz`) does this:
+A post-generation Rx(180°) transformation (the converter default) does this:
 ```cpp
 for each vertex v in navmesh:
     v.y = -v.y
@@ -117,7 +117,7 @@ The `--revoxelize` flag implements **Option A** from testing: extract transforme
 ```
 Input OBJ (Z-up, unrotated)
     ↓
-[Step 1] Convert with --flip-yz
+[Step 1] Convert with default axis flip
     - Voxelize in Z-up space (good connectivity)
     - Apply Rx(180°) to vertices (Y-up frame)
     - Result: Good connectivity, jagged paths
@@ -127,7 +127,7 @@ Input OBJ (Z-up, unrotated)
     - Extract all walkable polygon vertices
     - Write to temporary OBJ file (in Y-up frame)
     ↓
-[Step 3] Re-convert without --flip-yz
+[Step 3] Re-convert without default axis flip
     - Voxelize the temporary OBJ (now treated as native Recast space)
     - Recast treats Y-up geometry as its native frame
     - Voxelization optimized for Y-up → optimal portal topology
@@ -141,7 +141,7 @@ Output: Smooth paths + good connectivity + clean portal graph
 Testing on real FFXI zones demonstrated dramatic improvements:
 
 **Al'Taieu Interior**
-| Metric | Baseline (--flip-yz) | With --revoxelize |
+| Metric | Baseline (default flip) | With --revoxelize |
 |--------|----------------------|-------------------|
 | Polys | 20,354 | 17,406 |
 | Components | 94 | 266 |
@@ -155,7 +155,7 @@ Sample pathfinding result:
 - Revoxelized path: 3 direct waypoints
 
 **Castle Oztroja**
-| Metric | Baseline (--flip-yz) | With --revoxelize |
+| Metric | Baseline (default flip) | With --revoxelize |
 |--------|----------------------|-------------------|
 | Polys | 3,389 | 2,356 |
 | Components (connected) | 36 | 17 |
@@ -170,15 +170,15 @@ Sample pathfinding result:
 
 ```bash
 # Baseline with better connectivity but poor paths
-./vanav_convert --flip-yz input.obj output.bin
+./vanav_convert input.obj output.bin
 
 # Optimal paths with good connectivity
-./vanav_convert --flip-yz --revoxelize input.obj output.bin
+./vanav_convert --revoxelize input.obj output.bin
 ```
 
 ### How --revoxelize Works
 
-1. **First Pass**: Converts with `--flip-yz` (good connectivity, Y-up frame)
+1. **First Pass**: Converts with default axis flip (good connectivity, Y-up frame)
    - Creates temp binary file in `/tmp/`
 
 2. **Extraction Phase**: Calls `vanav_extract_verts` utility
@@ -186,7 +186,7 @@ Sample pathfinding result:
    - Extracts all walkable polygon vertices (with deduplication)
    - Writes to temp OBJ file (Y-up space)
 
-3. **Second Pass**: Re-converts temp OBJ without `--flip-yz`
+3. **Second Pass**: Re-converts temp OBJ without axis flip
    - Treats temp OBJ as native Recast space (Y-up)
    - Voxelizes in Y-up frame → optimal portal topology
    - Produces final output
@@ -231,13 +231,13 @@ Different Recast algorithms have varying sensitivity to axis alignment:
 - Component fragmentation is acceptable
 - You can live with ~11 waypoints on medium paths
 
-### Use --flip-yz Baseline If:
+### Use Default-Flip Baseline If:
 - You must process native FFXI OBJs without modification
 - Connectivity is your priority
 - You can accept jagged paths
 - File size is a concern (baseline is more compact)
 
-### Use --flip-yz --revoxelize (Recommended) If:
+### Use --revoxelize (Recommended) If:
 - You want optimal paths AND good connectivity
 - Processing time is acceptable (two conversion passes)
 - You need smooth pathfinding for NPC routing
@@ -249,7 +249,7 @@ Different Recast algorithms have varying sensitivity to axis alignment:
 
 ### Limitations
 
-1. **Monolithic Navmesh Only**: The `--flip-yz` transformation only works with monolithic (single-tile) navmesh. Tiled navmesh falls back to no transformation.
+1. **Monolithic Navmesh Only**: The default Rx(180°) transformation only works with monolithic (single-tile) navmesh. Tiled navmesh falls back to no transformation.
 
 2. **Extraction Tool Required**: `--revoxelize` requires `vanav_extract_verts` binary in the same directory as `vanav_convert`.
 

@@ -10,6 +10,52 @@
 
 struct TestWaypoint { float x, y, z; };
 
+inline bool FindNearestPolyPreferFloor(dtNavMeshQuery*      q,
+                                       const dtQueryFilter& filter,
+                                       const float*         point,
+                                       const float          halfExtents[3],
+                                       dtPolyRef*           outRef,
+                                       float                outSnapped[3])
+{
+    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
+    const float maxHorizDistSq =
+        halfExtents[0] * halfExtents[0] + halfExtents[2] * halfExtents[2];
+
+    bool found = false;
+    float best[3] = {0.0f, 0.0f, 0.0f};
+    dtPolyRef bestRef = 0;
+    for (const float yOff : kProbeYOffset) {
+        const float probe[3] = {point[0], point[1] + yOff, point[2]};
+        dtPolyRef ref = 0;
+        float snapped[3] = {0.0f, 0.0f, 0.0f};
+        if (dtStatusFailed(q->findNearestPoly(probe, halfExtents, &filter,
+                                              &ref, snapped))
+                || ref == 0) {
+            continue;
+        }
+
+        const float dx = snapped[0] - point[0];
+        const float dz = snapped[2] - point[2];
+        const float horizDistSq = dx * dx + dz * dz;
+        if (horizDistSq > maxHorizDistSq) continue;
+
+        if (!found || snapped[1] < best[1]) {
+            found = true;
+            bestRef = ref;
+            best[0] = snapped[0];
+            best[1] = snapped[1];
+            best[2] = snapped[2];
+        }
+    }
+
+    if (!found) return false;
+    *outRef = bestRef;
+    outSnapped[0] = best[0];
+    outSnapped[1] = best[1];
+    outSnapped[2] = best[2];
+    return true;
+}
+
 // Returns the straight-path waypoints between `from` and `to` using `nav`.
 // Returns an empty vector when either endpoint has no nearby polygon or the
 // positions are not mutually reachable.
@@ -35,14 +81,12 @@ inline std::vector<TestWaypoint> QueryPath(const dtNavMesh* nav,
         dtPolyRef startRef = 0, endRef = 0;
         float snappedStart[3], snappedEnd[3];
 
-        if (dtStatusFailed(q->findNearestPoly(from, halfExtents, &filter,
-                                              &startRef, snappedStart))
-                || startRef == 0) {
+        if (!FindNearestPolyPreferFloor(q, filter, from, halfExtents,
+                                        &startRef, snappedStart)) {
             continue;
         }
-        if (dtStatusFailed(q->findNearestPoly(to, halfExtents, &filter,
-                                              &endRef, snappedEnd))
-                || endRef == 0) {
+        if (!FindNearestPolyPreferFloor(q, filter, to, halfExtents,
+                                        &endRef, snappedEnd)) {
             continue;
         }
 

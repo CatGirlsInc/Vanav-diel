@@ -9,6 +9,7 @@
 #include <DetourAlloc.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -59,6 +60,157 @@ std::filesystem::path GuessConnectionsPath(const std::filesystem::path& zoneBinP
 
     return {};
 }
+
+struct HomePointMarker {
+    Vector3 pos;
+    std::string label;
+};
+
+std::optional<int> ParseJsonIntField(const std::string& s, const std::string& key) {
+    const std::size_t keyPos = s.find(key);
+    if (keyPos == std::string::npos) return std::nullopt;
+    const std::size_t colon = s.find(':', keyPos + key.size());
+    if (colon == std::string::npos) return std::nullopt;
+
+    int value = 0;
+    if (std::sscanf(s.c_str() + colon + 1, " %d", &value) != 1) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<int> ParseHomePointNumber(const std::string& text) {
+    const std::size_t hashPos = text.find('#');
+    if (hashPos == std::string::npos || hashPos + 1 >= text.size()) {
+        return std::nullopt;
+    }
+
+    int value = 0;
+    bool hasDigit = false;
+    for (std::size_t i = hashPos + 1; i < text.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (!std::isdigit(ch)) {
+            break;
+        }
+        hasDigit = true;
+        value = value * 10 + static_cast<int>(ch - '0');
+    }
+
+    if (!hasDigit) return std::nullopt;
+    return value;
+}
+
+std::optional<int> GuessZoneIdFromConnectionsJson(const std::filesystem::path& zoneBinPath) {
+    const std::filesystem::path jsonPath = GuessConnectionsPath(zoneBinPath);
+    if (jsonPath.empty()) return std::nullopt;
+
+    std::ifstream in(jsonPath);
+    if (!in) return std::nullopt;
+
+    const std::string content((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    return ParseJsonIntField(content, "\"zone_id\"");
+}
+
+#ifdef VANAV_VIEWER_HAS_SQLITE
+extern "C" {
+struct sqlite3;
+struct sqlite3_stmt;
+int sqlite3_open_v2(const char* filename, sqlite3** db, int flags, const char* zVfs);
+int sqlite3_close(sqlite3* db);
+int sqlite3_prepare_v2(sqlite3* db, const char* zSql, int nByte, sqlite3_stmt** ppStmt, const char** pzTail);
+int sqlite3_bind_int(sqlite3_stmt* pStmt, int col, int val);
+int sqlite3_bind_text(sqlite3_stmt* pStmt, int col, const char* val, int n, void(*destructor)(void*));
+int sqlite3_step(sqlite3_stmt* pStmt);
+int sqlite3_finalize(sqlite3_stmt* pStmt);
+double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol);
+const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol);
+}
+
+static constexpr int kSqlOk = 0;
+static constexpr int kSqlRow = 100;
+static constexpr int kSqlReadonly = 0x00000001;
+
+std::vector<HomePointMarker> LoadHomePointMarkers(
+    const std::filesystem::path& dbPath,
+    const std::filesystem::path& zoneBinPath)
+{
+    std::vector<HomePointMarker> out;
+    if (dbPath.empty()) return out;
+
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(dbPath.string().c_str(), &db, kSqlReadonly, nullptr) != kSqlOk) {
+        return out;
+    }
+
+    int zoneId = -1;
+    if (const auto guessed = GuessZoneIdFromConnectionsJson(zoneBinPath)) {
+        zoneId = *guessed;
+    }
+
+    if (zoneId < 0) {
+        sqlite3_stmt* zoneStmt = nullptr;
+        const char* zoneSql =
+            "SELECT zone_id FROM zones WHERE canon = ? LIMIT 1";
+        if (sqlite3_prepare_v2(db, zoneSql, -1, &zoneStmt, nullptr) == kSqlOk) {
+            const std::string canon = zoneBinPath.stem().string();
+            sqlite3_bind_text(zoneStmt, 1, canon.c_str(), -1, nullptr);
+            if (sqlite3_step(zoneStmt) == kSqlRow) {
+                zoneId = static_cast<int>(sqlite3_column_double(zoneStmt, 0));
+            }
+        }
+        if (zoneStmt) sqlite3_finalize(zoneStmt);
+    }
+
+    if (zoneId < 0) {
+        sqlite3_close(db);
+        return out;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT name, polutils_name, pos_x, pos_y, pos_z "
+        "FROM npcs "
+        "WHERE zone_id = ? "
+        "AND (name LIKE 'HomePoint#%' OR polutils_name LIKE 'Home Point #%') "
+        "ORDER BY name";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != kSqlOk) {
+        sqlite3_close(db);
+        return out;
+    }
+
+    sqlite3_bind_int(stmt, 1, zoneId);
+    while (sqlite3_step(stmt) == kSqlRow) {
+        const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const char* polName = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const std::string labelSource = polName ? polName : (name ? name : "Home Point");
+        std::string markerLabel = labelSource;
+        if (const auto hpNum = ParseHomePointNumber(labelSource)) {
+            markerLabel = "HP#" + std::to_string(*hpNum);
+        }
+
+        out.push_back(HomePointMarker{
+            Vector3{
+                static_cast<float>(sqlite3_column_double(stmt, 2)),
+                static_cast<float>(sqlite3_column_double(stmt, 3)),
+                static_cast<float>(sqlite3_column_double(stmt, 4)),
+            },
+            markerLabel,
+        });
+    }
+
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return out;
+}
+#else
+std::vector<HomePointMarker> LoadHomePointMarkers(
+    const std::filesystem::path&,
+    const std::filesystem::path&)
+{
+    return {};
+}
+#endif
 
 // ─── Raycasting (private helper) ──────────────────────────────────────────────
 
@@ -349,6 +501,7 @@ int RunVizMode(
         gapDiagnosis.reset();
     }
     std::vector<ZoneTransition> transitions = LoadZoneTransitions(zonePath, args.flipYZ);
+    std::vector<HomePointMarker> homePoints = LoadHomePointMarkers(args.dbPath, zonePath);
 
     // ── Zone-loading helper ────────────────────────────────────────────────────
     auto LoadZone = [&](int idx) -> bool {
@@ -377,6 +530,7 @@ int RunVizMode(
         gapDiagnosis.reset();
         path.clear();
         transitions    = LoadZoneTransitions(zones[idx].path, args.flipYZ);
+        homePoints     = LoadHomePointMarkers(args.dbPath, zones[idx].path);
         currentZoneIdx = idx;
         return true;
     };
@@ -390,6 +544,7 @@ int RunVizMode(
     bool        drawWireframe = false;
     bool        showSolidEdges = false;
     bool        showTransitions = false;
+    bool        showHomePoints = true;
     bool        showAxes = true;
     bool        colorByComponent = false;
     bool        dropdownOpen  = false;
@@ -441,6 +596,7 @@ int RunVizMode(
             if (IsKeyPressed(KEY_TAB)) drawWireframe = !drawWireframe;
             if (IsKeyPressed(KEY_H)) showSolidEdges = !showSolidEdges;
             if (IsKeyPressed(KEY_B)) showTransitions = !showTransitions;
+            if (IsKeyPressed(KEY_P)) showHomePoints = !showHomePoints;
             if (IsKeyPressed(KEY_G)) showAxes = !showAxes;
             if (IsKeyPressed(KEY_V)) colorByComponent = !colorByComponent;
             if (IsKeyPressed(KEY_F)) {
@@ -467,6 +623,7 @@ int RunVizMode(
             if (IsKeyPressed(KEY_TAB)) drawWireframe = !drawWireframe;
             if (IsKeyPressed(KEY_H)) showSolidEdges = !showSolidEdges;
             if (IsKeyPressed(KEY_B)) showTransitions = !showTransitions;
+            if (IsKeyPressed(KEY_P)) showHomePoints = !showHomePoints;
             if (IsKeyPressed(KEY_G)) showAxes = !showAxes;
             if (IsKeyPressed(KEY_V)) colorByComponent = !colorByComponent;
 
@@ -607,6 +764,15 @@ int RunVizMode(
             }
         }
 
+        if (showHomePoints) {
+            const float h = markerR * 2.6f;
+            for (const HomePointMarker& hp : homePoints) {
+                const Vector3 top = {hp.pos.x, hp.pos.y + h, hp.pos.z};
+                DrawSphere(hp.pos, markerR * 0.95f, Color{90, 170, 255, 255});
+                DrawLine3D(hp.pos, top, Color{140, 210, 255, 230});
+            }
+        }
+
         // Path and endpoint markers
         if (!path.empty()) {
             for (std::size_t i = 0; i + 1 < path.size(); ++i) {
@@ -648,6 +814,9 @@ int RunVizMode(
             if (!gapDiagnosis->reasons.empty()) ++hudLines;
             if (gapDiagnosis->reasons.size() > 1) ++hudLines;
         }
+        if (showTransitions) ++hudLines;
+        if (showHomePoints) ++hudLines;
+        if (showAxes) ++hudLines;
         hudLines += 2; // controls lines
 
         int hudY = 12;
@@ -709,22 +878,49 @@ int RunVizMode(
         }
 
         if (inputMode == InputMode::Fly) {
-            DrawText("WASD+mouse: fly  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  G: axes  |  F: UI mode",
+            DrawText("WASD+mouse: fly  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  P: homepoints  |  G: axes  |  F: UI mode",
                      kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255}); hudY += kLineH;
         } else {
-            DrawText("F/ESC: fly mode  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  G: axes  |  C: clear path",
+            DrawText("F/ESC: fly mode  |  TAB: wireframe  |  H: solid edges  |  B: boundaries  |  P: homepoints  |  G: axes  |  C: clear path",
                      kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255}); hudY += kLineH;
             DrawText("S: place start   |  E: place end   |  V: component colors",
-                     kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255});
+                     kHudX + 8, hudY, kFontSz, Color{170, 190, 210, 255}); hudY += kLineH;
         }
 
         if (showAxes) {
             DrawText("Axes: X red  Y green (up)  Z blue", kHudX + 8, hudY, kFontSz, Color{180, 210, 255, 255});
+            hudY += kLineH;
         }
 
         if (showTransitions) {
             DrawText(TextFormat("Zone transitions: %d", static_cast<int>(transitions.size())),
                      kHudX + 8, hudY, kFontSz, Color{255, 190, 120, 255});
+            hudY += kLineH;
+        }
+
+        if (showHomePoints) {
+            DrawText(TextFormat("Home points: %d", static_cast<int>(homePoints.size())),
+                     kHudX + 8, hudY, kFontSz, Color{140, 210, 255, 255});
+            hudY += kLineH;
+        }
+
+        if (showHomePoints) {
+            const int swBound = GetScreenWidth();
+            const int shBound = GetScreenHeight();
+            const int maxLabels = 20;
+            int drawn = 0;
+            for (const HomePointMarker& hp : homePoints) {
+                if (drawn >= maxLabels) break;
+                const Vector3 labelPos3 = {hp.pos.x, hp.pos.y + markerR * 2.8f, hp.pos.z};
+                const Vector2 labelPos2 = GetWorldToScreen(labelPos3, camera);
+                if (labelPos2.x < 0.0f || labelPos2.x > static_cast<float>(swBound) ||
+                    labelPos2.y < 0.0f || labelPos2.y > static_cast<float>(shBound)) {
+                    continue;
+                }
+                DrawText(hp.label.c_str(), static_cast<int>(labelPos2.x), static_cast<int>(labelPos2.y), 14,
+                         Color{180, 230, 255, 240});
+                ++drawn;
+            }
         }
 
         // ── HUD: zone dropdown (top-right) ─────────────────────────────────────
@@ -782,7 +978,7 @@ int RunVizMode(
                 const char* banner =
                     (placeAction == PlaceAction::Start) ? "Click mesh to place START  (green)" :
                     (placeAction == PlaceAction::End)   ? "Click mesh to place END    (red)"   :
-                                                          "UI mode \xe2\x80\x94 S: start  E: end  C: clear  F/ESC: fly";
+                                                          "UI mode: click zone dropdown or S/E to place endpoints";
                 const Color bannerCol =
                     (placeAction == PlaceAction::Start) ? Color{0,   230,  80, 255} :
                     (placeAction == PlaceAction::End)   ? Color{230,  60,  60, 255} :

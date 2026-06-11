@@ -179,6 +179,10 @@ if (BUILD_BIN_VISUALIZER)
     ${CMAKE_SOURCE_DIR}/src/conversion
   )
   target_link_libraries(vanav_viewer PRIVATE Detour raylib vanav_zone_router vanav_navmesh_debug)
+  if (EXISTS ${SQLITE3_LIBRARY})
+    target_link_libraries(vanav_viewer PRIVATE ${SQLITE3_LIBRARY})
+    target_compile_definitions(vanav_viewer PRIVATE VANAV_VIEWER_HAS_SQLITE=1)
+  endif()
   target_compile_options(vanav_viewer PRIVATE ${WARN_FLAGS})
 
   add_executable(vanav_extract_verts
@@ -195,14 +199,17 @@ if (BUILD_BIN_VISUALIZER)
 endif()
 
 if (BUILD_UNIT_TESTS)
+  file(GLOB_RECURSE VANAV_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/test/*.cpp"
+  )
+
   add_executable(vanav_tests
-    test/test_mog_house_reachability.cpp
-    test/test_jeuno_reachability.cpp
-    test/test_obj_to_mset_cli.cpp
+    ${VANAV_TEST_SOURCES}
     src/conversion/obj_to_mset_cli.cpp
   )
   target_include_directories(vanav_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/test/pathfinding
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/conversion
     ${CMAKE_SOURCE_DIR}/src/pathfinding
@@ -214,8 +221,13 @@ if (BUILD_UNIT_TESTS)
     vanav_navmesh_core
     vanav_zone_router
   )
+  if (EXISTS ${SQLITE3_LIBRARY})
+    target_link_libraries(vanav_tests PRIVATE ${SQLITE3_LIBRARY})
+    target_compile_definitions(vanav_tests PRIVATE VANAV_TESTS_HAS_SQLITE=1)
+  endif()
   target_compile_definitions(vanav_tests PRIVATE
     NAVMESH_DIR="${VANAV_MSET_DIR}"
+    CONNECTIONS_DIR="${CMAKE_SOURCE_DIR}/OBJs"
   )
   target_compile_options(vanav_tests PRIVATE ${WARN_FLAGS})
 

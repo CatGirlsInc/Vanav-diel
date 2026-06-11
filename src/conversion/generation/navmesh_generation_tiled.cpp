@@ -5,6 +5,9 @@
 #include <DetourNavMeshBuilder.h>
 #include <Recast.h>
 
+#include "../postprocessing/navmesh_postprocessing.h"
+
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <unordered_map>
@@ -52,6 +55,12 @@ int ILog2(int v)
         ++r;
     }
     return r;
+}
+
+int ComputeAdaptiveDeadPruneMinKeepPolys(int totalPolys, int baseMinKeepPolys)
+{
+    const int adaptiveBySize = std::max(0, totalPolys / 200); // 0.5%
+    return std::max(baseMinKeepPolys, adaptiveBySize);
 }
 
 ConnectivityStats ComputeConnectivityStats(const dtNavMesh* navMesh)
@@ -373,12 +382,25 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
               << " polys across " << conn.components << " components"
               << " (ratio=" << largestRatio << ")\n";
 
-    static constexpr float kMinLargestComponentRatio = 0.60f;
-    if (largestRatio < kMinLargestComponentRatio) {
-        std::cerr << "  [tiled] rejected: connectivity ratio below threshold "
-                  << kMinLargestComponentRatio << "\n";
-        dtFreeNavMesh(navMesh);
-        return false;
+    if (cfg.pruneDeadComponents && !cfg.deadPruneAnchors.empty()) {
+        const float edgeMargin = static_cast<float>(tileSize) * base.cs * 0.25f;
+        const float extents[3] = {cfg.deadPruneSnapRadius,
+                                  cfg.deadPruneSnapRadius * 3.0f,
+                                  cfg.deadPruneSnapRadius};
+        const int minKeepPolys = ComputeAdaptiveDeadPruneMinKeepPolys(
+            conn.totalPolys, cfg.deadPruneMinKeepPolys);
+        const DeadComponentPruneStats dps = PruneDeadNavMeshComponentsSafeInterior(
+            navMesh, cfg.deadPruneAnchors, extents, minKeepPolys,
+            edgeMargin);
+        if (dps.totalComponents > 0) {
+            std::cerr << "  [tiled dead prune] kept " << dps.keptPolys
+                      << " polys across " << dps.keptComponents << "/"
+                      << dps.totalComponents << " components"
+                      << " (pruned=" << dps.prunedPolys << " polys in "
+                      << dps.prunedComponents << " components"
+                      << ", edgeMargin=" << edgeMargin
+                      << ", minKeepPolys=" << minKeepPolys << ")\n";
+        }
     }
 
     *outNavMesh = navMesh;

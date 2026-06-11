@@ -48,7 +48,57 @@ struct QuantizedVertexKeyHash {
     }
 };
 
+struct AnchorSnapChoice {
+    bool      found = false;
+    dtPolyRef ref   = 0;
+    float     snapped[3] = {0.0f, 0.0f, 0.0f};
+};
+
+// Boundary/NPC anchors can sit slightly above floor level (or above stacked
+// walkable layers). To reduce accidental ceiling selection, probe several
+// vertical offsets and choose the lowest nearby snapped surface.
+AnchorSnapChoice FindAnchorPolyPreferLowerSurface(dtNavMeshQuery*   query,
+                                                  const dtQueryFilter& filter,
+                                                  const float        anchor[3],
+                                                  const float        extents[3])
+{
+    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
+    const float maxHorizDistSq = extents[0] * extents[0] + extents[2] * extents[2];
+
+    AnchorSnapChoice best;
+    for (const float yOff : kProbeYOffset) {
+        float probe[3] = {anchor[0], anchor[1] + yOff, anchor[2]};
+        dtPolyRef ref = 0;
+        float snapped[3] = {0.0f, 0.0f, 0.0f};
+        if (dtStatusFailed(query->findNearestPoly(probe, extents, &filter, &ref, snapped))
+                || ref == 0) {
+            continue;
+        }
+
+        const float dx = snapped[0] - anchor[0];
+        const float dz = snapped[2] - anchor[2];
+        const float horizDistSq = dx * dx + dz * dz;
+        if (horizDistSq > maxHorizDistSq) continue;
+
+        if (!best.found || snapped[1] < best.snapped[1]) {
+            best.found = true;
+            best.ref = ref;
+            best.snapped[0] = snapped[0];
+            best.snapped[1] = snapped[1];
+            best.snapped[2] = snapped[2];
+        }
+    }
+    return best;
+}
+
 } // namespace
+
+DeadComponentPruneStats PruneDeadNavMeshComponentsSafeInterior(
+    const dtNavMesh*                          navMesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    const float                               extents[3],
+    int                                       minKeepPolys,
+    float                                     edgeMargin);
 
 bool ExtractObjMeshFromNavMesh(const dtNavMesh* navMesh, ObjMesh& outMesh)
 {
@@ -146,14 +196,34 @@ DeadComponentPruneStats PruneDeadNavMeshComponents(
     const float                               extents[3],
     int                                       minKeepPolys)
 {
+    return PruneDeadNavMeshComponentsSafeInterior(navMesh, anchors, extents,
+                                                  minKeepPolys, 0.0f);
+}
+
+DeadComponentPruneStats PruneDeadNavMeshComponentsSafeInterior(
+    const dtNavMesh*                          navMesh,
+    const std::vector<std::array<float, 3>>& anchors,
+    const float                               extents[3],
+    int                                       minKeepPolys,
+    float                                     edgeMargin)
+{
     DeadComponentPruneStats stats{};
     if (!navMesh || anchors.empty()) return stats;
+    if (edgeMargin < 0.0f) edgeMargin = 0.0f;
 
     std::vector<dtPolyRef> allRefs;
     const int maxTiles = navMesh->getMaxTiles();
+    float globalMinX = std::numeric_limits<float>::infinity();
+    float globalMinZ = std::numeric_limits<float>::infinity();
+    float globalMaxX = -std::numeric_limits<float>::infinity();
+    float globalMaxZ = -std::numeric_limits<float>::infinity();
     for (int ti = 0; ti < maxTiles; ++ti) {
         const dtMeshTile* tile = navMesh->getTile(ti);
         if (!tile || !tile->header) continue;
+        globalMinX = std::min(globalMinX, tile->header->bmin[0]);
+        globalMinZ = std::min(globalMinZ, tile->header->bmin[2]);
+        globalMaxX = std::max(globalMaxX, tile->header->bmax[0]);
+        globalMaxZ = std::max(globalMaxZ, tile->header->bmax[2]);
         const dtPolyRef base = navMesh->getPolyRefBase(tile);
         for (int pi = 0; pi < tile->header->polyCount; ++pi) {
             const dtPoly* poly = &tile->polys[pi];
@@ -214,16 +284,41 @@ DeadComponentPruneStats PruneDeadNavMeshComponents(
         }
     }
 
+    std::vector<float> compMinX(componentSizes.size(), std::numeric_limits<float>::infinity());
+    std::vector<float> compMinZ(componentSizes.size(), std::numeric_limits<float>::infinity());
+    std::vector<float> compMaxX(componentSizes.size(), -std::numeric_limits<float>::infinity());
+    std::vector<float> compMaxZ(componentSizes.size(), -std::numeric_limits<float>::infinity());
+
+    for (int ti = 0; ti < maxTiles; ++ti) {
+        const dtMeshTile* tile = navMesh->getTile(ti);
+        if (!tile || !tile->header) continue;
+        const dtPolyRef base = navMesh->getPolyRefBase(tile);
+        for (int pi = 0; pi < tile->header->polyCount; ++pi) {
+            const dtPoly* poly = &tile->polys[pi];
+            if (poly->flags == 0 || poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION) continue;
+            const auto it = polyToComp.find(base | static_cast<dtPolyRef>(pi));
+            if (it == polyToComp.end()) continue;
+            const int ci = it->second;
+            for (unsigned int vi = 0; vi < poly->vertCount; ++vi) {
+                const float x = tile->verts[poly->verts[vi] * 3 + 0];
+                const float z = tile->verts[poly->verts[vi] * 3 + 2];
+                compMinX[ci] = std::min(compMinX[ci], x);
+                compMinZ[ci] = std::min(compMinZ[ci], z);
+                compMaxX[ci] = std::max(compMaxX[ci], x);
+                compMaxZ[ci] = std::max(compMaxZ[ci], z);
+            }
+        }
+    }
+
     dtNavMeshQuery* query = dtAllocNavMeshQuery();
     if (query) {
         if (dtStatusSucceed(query->init(navMesh, 2048))) {
             dtQueryFilter filter;
             for (const auto& a : anchors) {
-                dtPolyRef ref = 0;
-                float nearest[3];
-                if (dtStatusSucceed(query->findNearestPoly(
-                        a.data(), extents, &filter, &ref, nearest)) && ref) {
-                    const auto it = polyToComp.find(ref);
+                const AnchorSnapChoice snap = FindAnchorPolyPreferLowerSurface(
+                    query, filter, a.data(), extents);
+                if (snap.found && snap.ref) {
+                    const auto it = polyToComp.find(snap.ref);
                     if (it != polyToComp.end()) {
                         compLive[static_cast<std::size_t>(it->second)] = true;
                     }
@@ -231,6 +326,20 @@ DeadComponentPruneStats PruneDeadNavMeshComponents(
             }
         }
         dtFreeNavMeshQuery(query);
+    }
+
+    if (edgeMargin > 0.0f && std::isfinite(globalMinX) && std::isfinite(globalMinZ)) {
+        for (std::size_t ci = 0; ci < componentSizes.size(); ++ci) {
+            if (compLive[ci]) continue;
+            const bool touchesEdge =
+                (compMinX[ci] <= globalMinX + edgeMargin) ||
+                (compMaxX[ci] >= globalMaxX - edgeMargin) ||
+                (compMinZ[ci] <= globalMinZ + edgeMargin) ||
+                (compMaxZ[ci] >= globalMaxZ - edgeMargin);
+            if (touchesEdge) {
+                compLive[ci] = true;
+            }
+        }
     }
 
     for (int ti = 0; ti < maxTiles; ++ti) {
