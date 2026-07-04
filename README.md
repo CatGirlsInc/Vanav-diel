@@ -69,7 +69,7 @@ When used with the default transform, `--revoxelize` re-voxelizes the transforme
 - Al'Taieu: 11 waypoints → 3 waypoints (3.7× improvement)
 - Castle Oztroja: 36 components → 17 components, 64% file size reduction
 
-See [RECAST_AXIS_SENSITIVITY.md](RECAST_AXIS_SENSITIVITY.md) for detailed technical analysis of why pre-rotation and post-rotation produce different results.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for architectural context on coordinate-space handling, axis sensitivity, and revoxelization trade-offs.
 
 ## Tests
 

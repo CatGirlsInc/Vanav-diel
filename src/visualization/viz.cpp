@@ -488,8 +488,24 @@ int RunVizMode(
     std::optional<debugnav::PointComponentLabel> endLabel;
     std::optional<debugnav::GapDiagnosis> gapDiagnosis;
 
+    auto ComputePathFromArgs = [&](const dtNavMesh* mesh, const float* from, const float* to) {
+        return ComputePath(mesh,
+                           from,
+                           to,
+                           args.debugPath,
+                           args.steerWalls,
+                           args.steerWallMargin,
+                           args.steerProbeRadius,
+                           args.steerStrength,
+                           args.steerIterations,
+                           args.reportClearance,
+                           args.smoothFollow,
+                           args.followStepSize,
+                           args.followMaxPoints);
+    };
+
     if (hasStart && hasEnd) {
-        path = ComputePath(curMesh, startPos, endPos);
+        path = ComputePathFromArgs(curMesh, startPos, endPos);
         startLabel = debugnav::LabelPointOnNavMesh(curMesh, connectivity, startPos);
         endLabel = debugnav::LabelPointOnNavMesh(curMesh, connectivity, endPos);
         gapDiagnosis = debugnav::DiagnosePointGap(curMesh, connectivity, startPos, endPos);
@@ -681,7 +697,7 @@ int RunVizMode(
                         }
                         placeAction = PlaceAction::None;
                         if (hasStart && hasEnd) {
-                            path = ComputePath(curMesh, startPos, endPos);
+                            path = ComputePathFromArgs(curMesh, startPos, endPos);
                             gapDiagnosis = debugnav::DiagnosePointGap(curMesh, connectivity, startPos, endPos);
                             const std::string zn = (currentZoneIdx >= 0)
                                 ? zones[currentZoneIdx].name

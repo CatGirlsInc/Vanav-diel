@@ -1,4 +1,5 @@
 #include "world_route.h"
+#include "zone_route.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,7 +16,6 @@
 
 #include <DetourAlloc.h>
 #include <DetourNavMesh.h>
-#include <DetourNavMeshQuery.h>
 
 extern "C" {
 struct sqlite3;
@@ -34,15 +34,6 @@ int sqlite3_column_int(sqlite3_stmt* pStmt, int iCol);
 constexpr int SQLITE_OK = 0;
 constexpr int SQLITE_ROW = 100;
 constexpr int SQLITE_OPEN_READONLY = 0x00000001;
-constexpr int kMaxSearchNodes = 16384;
-constexpr int kMaxPathPolys = 512;
-constexpr int kMaxStraightPath = 512;
-constexpr float kQueryExtentsCandidates[][3] = {
-    {5.0f, 20.0f, 5.0f},
-    {15.0f, 120.0f, 15.0f},
-    {40.0f, 400.0f, 40.0f},
-    {80.0f, 800.0f, 80.0f},
-};
 
 struct FfxiNavMeshHeader {
     std::uint32_t magic;
@@ -60,60 +51,10 @@ struct FfxiNavMeshTileHeader {
     std::uint32_t dataSize;
 };
 
-struct PathWaypoint {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-    unsigned char flags = 0;
-};
-
 constexpr std::uint32_t kFfxiMeshSetMagic = 0x4d534554;
 constexpr std::uint32_t kFfxiMeshSetVersion = 1;
 
 namespace {
-
-bool FindNearestPolyPreferFloor(dtNavMeshQuery*      query,
-                                const dtQueryFilter& filter,
-                                const float*         point,
-                                const float          halfExtents[3],
-                                dtPolyRef*           outRef,
-                                float                outSnapped[3]) {
-    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
-    const float maxHorizDistSq =
-        halfExtents[0] * halfExtents[0] + halfExtents[2] * halfExtents[2];
-
-    bool found = false;
-    float best[3] = {0.0f, 0.0f, 0.0f};
-    dtPolyRef bestRef = 0;
-    for (const float yOff : kProbeYOffset) {
-        const float probe[3] = {point[0], point[1] + yOff, point[2]};
-        dtPolyRef ref = 0;
-        float snapped[3] = {0.0f, 0.0f, 0.0f};
-        const dtStatus st =
-            query->findNearestPoly(probe, halfExtents, &filter, &ref, snapped);
-        if (dtStatusFailed(st) || ref == 0) continue;
-
-        const float dx = snapped[0] - point[0];
-        const float dz = snapped[2] - point[2];
-        const float horizDistSq = dx * dx + dz * dz;
-        if (horizDistSq > maxHorizDistSq) continue;
-
-        if (!found || snapped[1] < best[1]) {
-            found = true;
-            bestRef = ref;
-            best[0] = snapped[0];
-            best[1] = snapped[1];
-            best[2] = snapped[2];
-        }
-    }
-
-    if (!found) return false;
-    *outRef = bestRef;
-    outSnapped[0] = best[0];
-    outSnapped[1] = best[1];
-    outSnapped[2] = best[2];
-    return true;
-}
 
 std::string NormalizeLabel(const std::string& text) {
     std::string out;
@@ -223,7 +164,7 @@ bool LoadWholeFile(const std::filesystem::path& path, std::vector<unsigned char>
     return static_cast<bool>(file.read(reinterpret_cast<char*>(outData->data()), size));
 }
 
-bool BuildNavMeshFromFfxiBin(const std::filesystem::path& path, dtNavMesh** outNavMesh) {
+bool BuildNavMeshFromFfxiBinLocal(const std::filesystem::path& path, dtNavMesh** outNavMesh) {
     std::vector<unsigned char> data;
     if (!LoadWholeFile(path, &data)) {
         return false;
@@ -316,84 +257,6 @@ bool BuildNavMeshFromFfxiBin(const std::filesystem::path& path, dtNavMesh** outN
     return true;
 }
 
-std::vector<PathWaypoint> ComputePath(
-    const dtNavMesh* navMesh,
-    const float* startPos,
-    const float* endPos)
-{
-    for (const float (&halfExtents)[3] : kQueryExtentsCandidates) {
-        dtNavMeshQuery* query = dtAllocNavMeshQuery();
-        if (!query) {
-            return {};
-        }
-
-        dtStatus status = query->init(navMesh, kMaxSearchNodes);
-        if (dtStatusFailed(status)) {
-            dtFreeNavMeshQuery(query);
-            return {};
-        }
-
-        dtQueryFilter filter;
-
-        dtPolyRef startRef = 0;
-        dtPolyRef endRef = 0;
-        float snappedStart[3];
-        float snappedEnd[3];
-
-        if (!FindNearestPolyPreferFloor(query, filter, startPos, halfExtents,
-                                        &startRef, snappedStart)) {
-            dtFreeNavMeshQuery(query);
-            continue;
-        }
-
-        if (!FindNearestPolyPreferFloor(query, filter, endPos, halfExtents,
-                                        &endRef, snappedEnd)) {
-            dtFreeNavMeshQuery(query);
-            continue;
-        }
-
-        dtPolyRef polys[kMaxPathPolys];
-        int polyCount = 0;
-        status = query->findPath(startRef, endRef, snappedStart, snappedEnd, &filter, polys, &polyCount, kMaxPathPolys);
-        if (dtStatusFailed(status) || polyCount == 0) {
-            dtFreeNavMeshQuery(query);
-            continue;
-        }
-
-        float straightPath[kMaxStraightPath * 3];
-        unsigned char straightPathFlags[kMaxStraightPath];
-        dtPolyRef straightPathRefs[kMaxStraightPath];
-        int straightPathCount = 0;
-
-        status = query->findStraightPath(
-            snappedStart, snappedEnd,
-            polys, polyCount,
-            straightPath, straightPathFlags, straightPathRefs,
-            &straightPathCount, kMaxStraightPath);
-
-        if (dtStatusFailed(status) || straightPathCount == 0) {
-            dtFreeNavMeshQuery(query);
-            continue;
-        }
-
-        std::vector<PathWaypoint> result;
-        result.reserve(static_cast<std::size_t>(straightPathCount));
-        for (int i = 0; i < straightPathCount; ++i) {
-            result.push_back({
-                straightPath[i * 3 + 0],
-                straightPath[i * 3 + 1],
-                straightPath[i * 3 + 2],
-                straightPathFlags[i],
-            });
-        }
-
-        dtFreeNavMeshQuery(query);
-        return result;
-    }
-
-    return {};
-}
-
 class ZoneNavMeshCache {
 public:
     ~ZoneNavMeshCache() {
@@ -411,7 +274,7 @@ public:
 
         dtNavMesh* navMesh = nullptr;
         const std::filesystem::path path = GuessZoneMeshPath(navMeshDir, zoneName);
-        if (!BuildNavMeshFromFfxiBin(path, &navMesh)) {
+        if (!BuildNavMeshFromFfxiBinLocal(path, &navMesh)) {
             if (warnings) warnings->push_back("failed to load navmesh: " + path.string());
             return nullptr;
         }
@@ -430,6 +293,7 @@ bool ComputeWalkLeg(
     const std::string& zoneName,
     const float startPos[3],
     const float endPos[3],
+    const WorldPathOptions& pathOptions,
     std::vector<WorldWalkWaypoint>* outWaypoints,
     std::vector<std::string>* warnings)
 {
@@ -438,7 +302,19 @@ bool ComputeWalkLeg(
         return false;
     }
 
-    const std::vector<PathWaypoint> path = ComputePath(navMesh, startPos, endPos);
+    const std::vector<::PathWaypoint> path = ::ComputePath(navMesh,
+                                                           startPos,
+                                                           endPos,
+                                                           false,
+                                                           false,
+                                                           0.80f,
+                                                           4.00f,
+                                                           0.80f,
+                                                           2,
+                                                           false,
+                                                           pathOptions.smoothFollow,
+                                                           pathOptions.followStepSize,
+                                                           pathOptions.followMaxPoints);
     if (path.empty()) {
         if (warnings) warnings->push_back("no intra-zone path found in " + zoneName);
         return false;
@@ -460,13 +336,14 @@ void AppendWalkLeg(
     const std::string& zoneName,
     const float startPos[3],
     const float endPos[3],
+    const WorldPathOptions& pathOptions,
     const std::string& fromLabel,
     const std::string& toLabel,
     float cost,
     std::vector<std::string>* warnings)
 {
     std::vector<WorldWalkWaypoint> waypoints;
-    if (!ComputeWalkLeg(cache, navMeshDir, zoneName, startPos, endPos, &waypoints, warnings)) {
+    if (!ComputeWalkLeg(cache, navMeshDir, zoneName, startPos, endPos, pathOptions, &waypoints, warnings)) {
         return;
     }
 
@@ -766,6 +643,58 @@ int LevenshteinDistance(const std::string& a, const std::string& b) {
     return prev.back();
 }
 
+WorldTargetMatch ScoreNpcMatch(
+    const WorldNpc& npc,
+    const std::string& normalizedQuery)
+{
+    int bestScore = std::numeric_limits<int>::min();
+    std::string bestLabel;
+    std::string bestKind;
+
+    const std::vector<std::string> labels = {
+        npc.name,
+        npc.polutilsName,
+        npc.zoneName + " " + npc.name,
+        npc.zoneName + " " + npc.polutilsName,
+    };
+
+    for (const std::string& label : labels) {
+        if (label.empty()) {
+            continue;
+        }
+
+        const std::string normalizedLabel = NormalizeLabel(label);
+        int score = 0;
+        std::string kind;
+        if (normalizedQuery == normalizedLabel) {
+            score = 10000;
+            kind = "exact";
+        } else if (normalizedLabel.find(normalizedQuery) != std::string::npos ||
+                   normalizedQuery.find(normalizedLabel) != std::string::npos) {
+            score = 9000;
+            kind = "substring";
+        } else {
+            const int distance = LevenshteinDistance(normalizedQuery, normalizedLabel);
+            const int longest = static_cast<int>(std::max(normalizedQuery.size(), normalizedLabel.size()));
+            score = 5000 - distance * 100 - longest;
+            kind = "fuzzy";
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestLabel = label;
+            bestKind = kind;
+        }
+    }
+
+    WorldTargetMatch match;
+    match.npc = npc;
+    match.matchedLabel = PrettyLabel(bestLabel);
+    match.matchKind = bestKind;
+    match.matchScore = bestScore;
+    return match;
+}
+
 std::string ReadText(sqlite3_stmt* stmt, int column) {
     const unsigned char* text = sqlite3_column_text(stmt, column);
     return text ? reinterpret_cast<const char*>(text) : std::string{};
@@ -885,71 +814,59 @@ std::optional<WorldTarget> ResolveWorldTarget(
     const std::string& query,
     std::vector<std::string>* outWarnings)
 {
-    const std::string normalizedQuery = NormalizeLabel(query);
-    if (normalizedQuery.empty()) {
-        if (outWarnings) outWarnings->push_back("empty target query");
-        return std::nullopt;
-    }
-
-    int bestScore = std::numeric_limits<int>::min();
-    std::size_t bestIndex = 0;
-    std::string bestLabel;
-    std::string bestKind;
-
-    for (std::size_t index = 0; index < graph.npcs.size(); ++index) {
-        const WorldNpc& npc = graph.npcs[index];
-        const std::vector<std::string> labels = {
-            npc.name,
-            npc.polutilsName,
-            npc.zoneName + " " + npc.name,
-            npc.zoneName + " " + npc.polutilsName,
-        };
-
-        for (const std::string& label : labels) {
-            if (label.empty()) {
-                continue;
-            }
-
-            const std::string normalizedLabel = NormalizeLabel(label);
-            int score = 0;
-            std::string kind;
-            if (normalizedQuery == normalizedLabel) {
-                score = 10000;
-                kind = "exact";
-            } else if (normalizedLabel.find(normalizedQuery) != std::string::npos || normalizedQuery.find(normalizedLabel) != std::string::npos) {
-                score = 9000;
-                kind = "substring";
-            } else {
-                const int distance = LevenshteinDistance(normalizedQuery, normalizedLabel);
-                const int longest = static_cast<int>(std::max(normalizedQuery.size(), normalizedLabel.size()));
-                score = 5000 - distance * 100 - longest;
-                kind = "fuzzy";
-            }
-
-            if (score > bestScore) {
-                bestScore = score;
-                bestIndex = index;
-                bestLabel = label;
-                bestKind = kind;
-            }
-        }
-    }
-
-    if (bestScore < 0) {
+    const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(graph, query, 1);
+    if (matches.empty()) {
         if (outWarnings) outWarnings->push_back("no world target matched query: " + query);
         return std::nullopt;
     }
 
-    if (bestKind == "fuzzy" && outWarnings) {
-        outWarnings->push_back("fuzzy target match used for: " + query + " -> " + PrettyLabel(bestLabel));
+    const WorldTargetMatch& best = matches.front();
+    if (best.matchKind == "fuzzy" && outWarnings) {
+        outWarnings->push_back("fuzzy target match used for: " + query + " -> " + best.matchedLabel);
     }
 
     WorldTarget target;
-    target.npc = graph.npcs[bestIndex];
-    target.matchedLabel = PrettyLabel(bestLabel);
-    target.matchKind = bestKind;
-    target.matchScore = bestScore;
+    target.npc = best.npc;
+    target.matchedLabel = best.matchedLabel;
+    target.matchKind = best.matchKind;
+    target.matchScore = best.matchScore;
     return target;
+}
+
+std::vector<WorldTargetMatch> FindWorldTargetMatches(
+    const WorldGraph& graph,
+    const std::string& query,
+    std::size_t maxMatches)
+{
+    const std::string normalizedQuery = NormalizeLabel(query);
+    if (normalizedQuery.empty()) {
+        return {};
+    }
+
+    std::vector<WorldTargetMatch> matches;
+    matches.reserve(graph.npcs.size());
+    for (const WorldNpc& npc : graph.npcs) {
+        WorldTargetMatch candidate = ScoreNpcMatch(npc, normalizedQuery);
+        if (candidate.matchScore >= 0) {
+            matches.push_back(std::move(candidate));
+        }
+    }
+
+    std::sort(matches.begin(), matches.end(), [](const WorldTargetMatch& a, const WorldTargetMatch& b) {
+        if (a.matchScore != b.matchScore) {
+            return a.matchScore > b.matchScore;
+        }
+        if (a.npc.zoneName != b.npc.zoneName) {
+            return a.npc.zoneName < b.npc.zoneName;
+        }
+        return a.npc.name < b.npc.name;
+    });
+
+    if (maxMatches > 0 && matches.size() > maxMatches) {
+        matches.resize(maxMatches);
+    }
+
+    return matches;
 }
 
 std::optional<WorldRoute> FindWorldRoute(
@@ -1048,6 +965,8 @@ void PrintWorldRoute(
     const WorldGraph& graph,
     const std::filesystem::path& navMeshDir,
     bool fileOutput,
+    bool writeAuxFiles,
+    const WorldPathOptions& pathOptions,
     std::vector<std::string>* outWarnings)
 {
     ZoneNavMeshCache cache;
@@ -1106,6 +1025,7 @@ void PrintWorldRoute(
             fromZoneIt->second.name,
             currentPos,
             anchorPos,
+            pathOptions,
             currentLabel,
             walkToLabel,
             0.0f,
@@ -1134,6 +1054,7 @@ void PrintWorldRoute(
             endZoneIt->second.name,
             currentPos,
             endPos,
+            pathOptions,
             currentLabel,
             expanded.end.matchedLabel,
             0.0f,
@@ -1235,8 +1156,9 @@ void PrintWorldRoute(
     }
     std::cout << "---\n";
 
-    std::ofstream zoneFile("route_zones.txt");
-    if (zoneFile) {
+    if (writeAuxFiles) {
+        std::ofstream zoneFile("route_zones.txt");
+        if (zoneFile) {
         zoneFile << std::fixed;
         zoneFile << "Zone Itinerary\n";
         zoneFile << "Start: " << expanded.start.npc.zoneName << " / " << expanded.start.matchedLabel << "\n";
@@ -1276,8 +1198,9 @@ void PrintWorldRoute(
             zoneFile << '\n';
         }
         zoneFile << "---\n";
-        zoneFile.close();
-        std::cout << "Wrote zone itinerary to route_zones.txt\n";
+            zoneFile.close();
+            std::cout << "Wrote zone itinerary to route_zones.txt\n";
+        }
     }
 
     std::size_t walkLegIndex = 0;
@@ -1292,10 +1215,11 @@ void PrintWorldRoute(
             continue;
         }
 
-        std::ostringstream filename;
-        filename << "route_walk_" << walkLegIndex << ".lua";
-        std::ofstream walkFile(filename.str());
-        if (walkFile) {
+        if (writeAuxFiles) {
+            std::ostringstream filename;
+            filename << "route_walk_" << walkLegIndex << ".lua";
+            std::ofstream walkFile(filename.str());
+            if (walkFile) {
             if (fileOutput) {
                 WriteWalkLegLuaTable(walkFile, leg, 0, true);
                 walkFile << '\n';
@@ -1317,8 +1241,9 @@ void PrintWorldRoute(
                 }
                 walkFile << "---\n";
             }
-            walkFile.close();
-            std::cout << "Wrote walk leg " << walkLegIndex << " to " << filename.str() << "\n";
+                walkFile.close();
+                std::cout << "Wrote walk leg " << walkLegIndex << " to " << filename.str() << "\n";
+            }
         }
 
         ++walkLegIndex;

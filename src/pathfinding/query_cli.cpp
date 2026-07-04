@@ -1,5 +1,6 @@
 #include "routing/zone_route.h"
 #include "routing/world_route.h"
+#include "route_request_utils.h"
 
 #include <DetourAlloc.h>
 #include <DetourNavMesh.h>
@@ -8,6 +9,8 @@
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -67,7 +70,9 @@ void PrintQueryUsage(const char* exeName) {
         << "  " << exeName << " <zone.bin> [--query] --from x,y,z --to x,y,z\n"
         << "  " << exeName << " <zone.bin> --info\n"
         << "  " << exeName << " --start-name <name> --end-name <name> [--db zone_graph.db] [--file]\n"
-        << "  " << exeName << " --world-route --start-name <name> --end-name <name> [--db zone_graph.db] [--file]\n\n"
+        << "  " << exeName << " --world-route --start-name <name> --end-name <name> [--db zone_graph.db] [--file]\n"
+        << "  " << exeName << " --match-name <query> [--match-limit N] [--db zone_graph.db]\n"
+        << "\n"
         << "Options:\n"
         << "  --dir <dir>          Navmesh directory (default: MSETs)\n"
         << "  --db <path>          zone_graph.db path (default: zone_graph.db)\n"
@@ -79,14 +84,120 @@ void PrintQueryUsage(const char* exeName) {
         << "  --world-route        World route query (optional when start/end names are provided)\n"
         << "  --start-name <name>  Start NPC / anchor name\n"
         << "  --end-name <name>    End NPC / anchor name\n"
-        << "  --file               Lua output for intra-zone path payloads (with return wrapper)\n";
+        << "  --file               Lua output for intra-zone path payloads (with return wrapper)\n"
+        << "  --start-index <n>    Select nth start match candidate (0-based)\n"
+        << "  --end-index <n>      Select nth end match candidate (0-based)\n"
+        << "  --match-name <text>  Print fuzzy NPC candidates\n"
+        << "  --match-limit <n>    Candidate list limit (default: 10)\n";
+}
+
+struct ExtraArgs {
+    std::string matchName;
+    int matchLimit = 10;
+    int startIndex = -1;
+    int endIndex = -1;
+};
+
+ExtraArgs ParseExtraArgs(int argc, char** argv) {
+    ExtraArgs args;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--match-name" && i + 1 < argc) {
+            args.matchName = argv[++i];
+        } else if (arg == "--match-limit" && i + 1 < argc) {
+            args.matchLimit = std::max(1, std::stoi(argv[++i]));
+        } else if (arg == "--start-index" && i + 1 < argc) {
+            args.startIndex = std::stoi(argv[++i]);
+        } else if (arg == "--end-index" && i + 1 < argc) {
+            args.endIndex = std::stoi(argv[++i]);
+        }
+    }
+    return args;
+}
+
+bool BuildWorldRouteOutput(
+    const WorldGraph& graph,
+    const std::filesystem::path& navMeshDir,
+    const std::string& startQuery,
+    const std::string& endQuery,
+    int startIndex,
+    int endIndex,
+    bool fileOutput,
+    const WorldPathOptions& pathOptions,
+    bool writeAuxFiles,
+    std::string* outText,
+    std::string* outError)
+{
+    WorldTarget start;
+    WorldTarget end;
+    if (!ResolveTargetForRouteRequest(graph, startQuery, startIndex, "start", &start, outError)) {
+        return false;
+    }
+    if (!ResolveTargetForRouteRequest(graph, endQuery, endIndex, "end", &end, outError)) {
+        return false;
+    }
+
+    std::vector<std::string> warnings;
+    const std::optional<WorldRoute> route = FindWorldRoute(graph, start, end, &warnings);
+    if (!route) {
+        if (outError) {
+            std::ostringstream msg;
+            msg << "No world route found.";
+            for (const std::string& warning : warnings) {
+                msg << "\nwarning: " << warning;
+            }
+            *outError = msg.str();
+        }
+        return false;
+    }
+
+    std::ostringstream capture;
+    std::streambuf* oldBuf = std::cout.rdbuf(capture.rdbuf());
+    PrintWorldRoute(*route, graph, navMeshDir, fileOutput, writeAuxFiles, pathOptions, &warnings);
+    std::cout.rdbuf(oldBuf);
+
+    for (const std::string& warning : warnings) {
+        capture << "warning: " << warning << '\n';
+    }
+
+    if (outText) {
+        *outText = capture.str();
+    }
+    return true;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    const ExtraArgs extra = ParseExtraArgs(argc, argv);
     const AppArgs args = ParseArgs(argc, argv);
+
     const bool worldMode = args.worldQuery || !args.startName.empty() || !args.endName.empty();
+
+    if (!extra.matchName.empty()) {
+        WorldGraph graph;
+        std::string loadError;
+        if (!LoadWorldGraph(args.dbPath, &graph, &loadError)) {
+            std::cerr << "Failed to load world graph from " << args.dbPath << ": " << loadError << '\n';
+            return 1;
+        }
+
+        const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(graph, extra.matchName, static_cast<std::size_t>(extra.matchLimit));
+        if (matches.empty()) {
+            std::cerr << "No matches found for: " << extra.matchName << '\n';
+            return 1;
+        }
+
+        for (std::size_t i = 0; i < matches.size(); ++i) {
+            const WorldTargetMatch& m = matches[i];
+            std::cout << "[" << i << "] "
+                      << m.npc.zoneName << " - " << m.npc.name
+                      << "  label=\"" << m.matchedLabel << "\""
+                      << "  kind=" << m.matchKind
+                      << "  score=" << m.matchScore << '\n';
+        }
+        return 0;
+    }
 
     if (worldMode) {
         if (args.startName.empty() || args.endName.empty()) {
@@ -101,32 +212,30 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::vector<std::string> warnings;
-        const std::optional<WorldTarget> start = ResolveWorldTarget(graph, args.startName, &warnings);
-        const std::optional<WorldTarget> end = ResolveWorldTarget(graph, args.endName, &warnings);
-        for (const std::string& warning : warnings) {
-            std::cerr << "warning: " << warning << '\n';
-        }
-
-        if (!start || !end) {
-            std::cerr << "Could not resolve one or both world targets.\n";
+        std::string routeText;
+        std::string routeError;
+        const WorldPathOptions pathOptions{
+            args.smoothFollow,
+            args.followStepSize,
+            args.followMaxPoints,
+        };
+        if (!BuildWorldRouteOutput(
+                graph,
+                args.navMeshDir,
+                args.startName,
+                args.endName,
+                extra.startIndex,
+                extra.endIndex,
+                args.fileOutput,
+            pathOptions,
+                true,
+                &routeText,
+                &routeError)) {
+            std::cerr << routeError << '\n';
             return 1;
         }
 
-        const std::optional<WorldRoute> route = FindWorldRoute(graph, *start, *end, &warnings);
-        for (const std::string& warning : warnings) {
-            std::cerr << "warning: " << warning << '\n';
-        }
-
-        if (!route) {
-            std::cerr << "No world route found.\n";
-            return 1;
-        }
-
-        PrintWorldRoute(*route, graph, args.navMeshDir, args.fileOutput, &warnings);
-        for (const std::string& warning : warnings) {
-            std::cerr << "warning: " << warning << '\n';
-        }
+        std::cout << routeText;
         return 0;
     }
 

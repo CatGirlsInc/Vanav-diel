@@ -21,6 +21,8 @@ Makefile
 *.pyo
 *.pyd
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sdf
 *.suo

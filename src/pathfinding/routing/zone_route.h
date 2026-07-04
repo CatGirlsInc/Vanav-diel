@@ -23,13 +23,26 @@ struct AppArgs {
     bool debugPath  = false;
     bool worldQuery = false;
     bool fileOutput = false; // print/write Lua-table friendly waypoint payloads
+    bool daemonMode = false; // run persistent pipe daemon
     bool flipYZ     = true;  // zone-transition coords are in FFXI-native space; flip to Y-up
+    bool steerWalls = false; // apply runtime wall-avoidance steering pass to interior waypoints
+    bool reportClearance = false; // print min wall distance along returned waypoints
+    bool smoothFollow = false; // iterative follow mode (RecastDemo-style stepping)
     bool hasFrom    = false;
     bool hasTo      = false;
+    float steerWallMargin = 0.80f;
+    float steerProbeRadius = 4.00f;
+    float steerStrength = 0.80f;
+    int steerIterations = 2;
+    float followStepSize = 0.50f;
+    int followMaxPoints = 2048;
     float fromPos[3] = {};
     float toPos[3]   = {};
     std::string startName;
     std::string endName;
+    std::string pipePath;
+    std::string pipeRequest;
+    std::string pipeRequestFile;
 };
 
 bool ParseVec3(const std::string& s, float* out);
@@ -50,7 +63,16 @@ std::vector<PathWaypoint> ComputePath(
     const dtNavMesh* navMesh,
     const float* startPos,
     const float* endPos,
-    bool debugPath = false);
+    bool debugPath = false,
+    bool steerWalls = false,
+    float steerWallMargin = 0.80f,
+    float steerProbeRadius = 4.00f,
+    float steerStrength = 0.80f,
+    int steerIterations = 2,
+    bool reportClearance = false,
+    bool smoothFollow = false,
+    float followStepSize = 0.50f,
+    int followMaxPoints = 2048);
 
 // Prints a freshly computed path to stdout (for copy-paste convenience).
 void PrintPathStdout(

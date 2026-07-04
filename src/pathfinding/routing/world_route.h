@@ -58,6 +58,8 @@ struct WorldTarget {
     int matchScore = 0;
 };
 
+using WorldTargetMatch = WorldTarget;
+
 struct WorldRouteStep {
     WorldConnection connection;
     std::string fromZoneName;
@@ -98,12 +100,23 @@ struct WorldRoute {
     float totalCost = 0.0f;
 };
 
+struct WorldPathOptions {
+    bool smoothFollow = false;
+    float followStepSize = 0.50f;
+    int followMaxPoints = 2048;
+};
+
 bool LoadWorldGraph(const std::filesystem::path& dbPath, WorldGraph* outGraph, std::string* outError);
 
 std::optional<WorldTarget> ResolveWorldTarget(
     const WorldGraph& graph,
     const std::string& query,
     std::vector<std::string>* outWarnings = nullptr);
+
+std::vector<WorldTargetMatch> FindWorldTargetMatches(
+    const WorldGraph& graph,
+    const std::string& query,
+    std::size_t maxMatches = 10);
 
 std::optional<WorldRoute> FindWorldRoute(
     const WorldGraph& graph,
@@ -116,4 +129,6 @@ void PrintWorldRoute(
     const WorldGraph& graph,
     const std::filesystem::path& navMeshDir,
     bool fileOutput,
+    bool writeAuxFiles,
+    const WorldPathOptions& pathOptions = {},
     std::vector<std::string>* outWarnings = nullptr);

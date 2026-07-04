@@ -7,12 +7,32 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_BIN_CONVERT "Build binary: OBJ to navmesh converter" ON)
 option(BUILD_BIN_ROUTING_CLI "Build binary: routing CLI" ON)
+option(BUILD_BIN_ROUTING_SERVER "Build binary: HTTP routing server" ON)
 option(BUILD_BIN_DEBUG_TOOL "Build binary: debug connectivity tool" ON)
 option(BUILD_BIN_VISUALIZER "Build binary: navmesh visualizer" ON)
 option(BUILD_UNIT_TESTS "Build unit tests" ON)
 
 set(VANAV_MSET_DIR "${CMAKE_SOURCE_DIR}/MSETs" CACHE PATH "Directory containing generated .bin navmeshes")
-set(SQLITE3_LIBRARY /lib/x86_64-linux-gnu/libsqlite3.so.0)
+set(VANAV_SQLITE_LIB "" CACHE FILEPATH "Optional explicit path to sqlite3 library")
+
+if (VANAV_SQLITE_LIB)
+  if (EXISTS "${VANAV_SQLITE_LIB}")
+    set(SQLite3_FOUND TRUE)
+  else()
+    message(FATAL_ERROR "VANAV_SQLITE_LIB was provided but does not exist: ${VANAV_SQLITE_LIB}")
+  endif()
+else()
+  find_package(SQLite3 QUIET)
+  if (SQLite3_FOUND)
+    set(VANAV_SQLITE_LIB SQLite::SQLite3)
+  else()
+    find_library(VANAV_SQLITE3_FALLBACK NAMES sqlite3 libsqlite3.so.0)
+    if (VANAV_SQLITE3_FALLBACK)
+      set(VANAV_SQLITE_LIB ${VANAV_SQLITE3_FALLBACK})
+      set(SQLite3_FOUND TRUE)
+    endif()
+  endif()
+endif()
 
 set(WARN_FLAGS
   $<$<CXX_COMPILER_ID:MSVC>:/W4>
@@ -65,8 +85,8 @@ if (BUILD_UNIT_TESTS)
   FetchContent_MakeAvailable(Catch2)
 endif()
 
-if (BUILD_BIN_ROUTING_CLI AND NOT EXISTS ${SQLITE3_LIBRARY})
-  message(FATAL_ERROR "Could not find libsqlite3 at ${SQLITE3_LIBRARY}")
+if (BUILD_BIN_ROUTING_CLI AND NOT SQLite3_FOUND)
+  message(FATAL_ERROR "BUILD_BIN_ROUTING_CLI requires SQLite3, but it was not found")
 endif()
 
 add_library(vanav_navmesh_core STATIC
@@ -129,8 +149,8 @@ if (BUILD_BIN_CONVERT)
     ${CMAKE_SOURCE_DIR}/src/debugging
   )
   target_link_libraries(vanav_convert PRIVATE Recast Detour vanav_navmesh_core vanav_navmesh_debug)
-  if (EXISTS ${SQLITE3_LIBRARY})
-    target_link_libraries(vanav_convert PRIVATE ${SQLITE3_LIBRARY})
+  if (SQLite3_FOUND)
+    target_link_libraries(vanav_convert PRIVATE ${VANAV_SQLITE_LIB})
     target_compile_definitions(vanav_convert PRIVATE VANAV_CONVERT_HAS_SQLITE=1)
   endif()
   target_compile_options(vanav_convert PRIVATE ${WARN_FLAGS})
@@ -139,6 +159,7 @@ endif()
 if (BUILD_BIN_ROUTING_CLI)
   add_executable(vanav_query
     src/pathfinding/query_cli.cpp
+    src/pathfinding/route_request_utils.cpp
     src/pathfinding/routing/world_route.cpp
   )
   target_include_directories(vanav_query PRIVATE
@@ -147,8 +168,24 @@ if (BUILD_BIN_ROUTING_CLI)
     ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
     ${CMAKE_SOURCE_DIR}/src/conversion
   )
-  target_link_libraries(vanav_query PRIVATE Detour ${SQLITE3_LIBRARY} vanav_zone_router)
+  target_link_libraries(vanav_query PRIVATE Detour ${VANAV_SQLITE_LIB} vanav_zone_router)
   target_compile_options(vanav_query PRIVATE ${WARN_FLAGS})
+endif()
+
+if (BUILD_BIN_ROUTING_SERVER)
+  add_executable(vanav_server
+    src/pathfinding/vanav_server.cpp
+    src/pathfinding/route_request_utils.cpp
+    src/pathfinding/routing/world_route.cpp
+  )
+  target_include_directories(vanav_server PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/pathfinding
+    ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
+    ${CMAKE_SOURCE_DIR}/src/conversion
+  )
+  target_link_libraries(vanav_server PRIVATE Detour ${VANAV_SQLITE_LIB} vanav_zone_router)
+  target_compile_options(vanav_server PRIVATE ${WARN_FLAGS})
 endif()
 
 if (BUILD_BIN_DEBUG_TOOL)
@@ -179,8 +216,8 @@ if (BUILD_BIN_VISUALIZER)
     ${CMAKE_SOURCE_DIR}/src/conversion
   )
   target_link_libraries(vanav_viewer PRIVATE Detour raylib vanav_zone_router vanav_navmesh_debug)
-  if (EXISTS ${SQLITE3_LIBRARY})
-    target_link_libraries(vanav_viewer PRIVATE ${SQLITE3_LIBRARY})
+  if (SQLite3_FOUND)
+    target_link_libraries(vanav_viewer PRIVATE ${VANAV_SQLITE_LIB})
     target_compile_definitions(vanav_viewer PRIVATE VANAV_VIEWER_HAS_SQLITE=1)
   endif()
   target_compile_options(vanav_viewer PRIVATE ${WARN_FLAGS})
@@ -205,6 +242,8 @@ if (BUILD_UNIT_TESTS)
 
   add_executable(vanav_tests
     ${VANAV_TEST_SOURCES}
+    src/pathfinding/route_request_utils.cpp
+    src/pathfinding/routing/world_route.cpp
     src/conversion/obj_to_mset_cli.cpp
   )
   target_include_directories(vanav_tests PRIVATE
@@ -221,8 +260,8 @@ if (BUILD_UNIT_TESTS)
     vanav_navmesh_core
     vanav_zone_router
   )
-  if (EXISTS ${SQLITE3_LIBRARY})
-    target_link_libraries(vanav_tests PRIVATE ${SQLITE3_LIBRARY})
+  if (SQLite3_FOUND)
+    target_link_libraries(vanav_tests PRIVATE ${VANAV_SQLITE_LIB})
     target_compile_definitions(vanav_tests PRIVATE VANAV_TESTS_HAS_SQLITE=1)
   endif()
   target_compile_definitions(vanav_tests PRIVATE
