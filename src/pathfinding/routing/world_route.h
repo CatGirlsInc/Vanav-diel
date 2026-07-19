@@ -122,7 +122,9 @@ std::optional<WorldRoute> FindWorldRoute(
     const WorldGraph& graph,
     const WorldTarget& start,
     const WorldTarget& end,
-    std::vector<std::string>* outWarnings = nullptr);
+    std::vector<std::string>* outWarnings = nullptr,
+    const std::filesystem::path& navMeshDir = {},
+    const WorldPathOptions& pathOptions = {});
 
 void PrintWorldRoute(
     const WorldRoute& route,

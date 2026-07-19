@@ -292,7 +292,13 @@ bool BuildWorldRouteOutput(
     }
 
     std::vector<std::string> warnings;
-    const std::optional<WorldRoute> route = FindWorldRoute(graph, start, end, &warnings);
+    const std::optional<WorldRoute> route = FindWorldRoute(
+        graph,
+        start,
+        end,
+        &warnings,
+        navMeshDir,
+        pathOptions);
     if (!route) {
         if (outError) {
             std::ostringstream msg;

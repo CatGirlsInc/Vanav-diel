@@ -487,6 +487,241 @@ float Distance3(const float ax, const float ay, const float az,
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+struct WarpAnchor {
+    int zoneId = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+using WarpAnchorByZone = std::unordered_map<int, std::vector<WarpAnchor>>;
+
+struct SyntheticWarpNetworks {
+    WarpAnchorByZone homepoints;
+    WarpAnchorByZone survivalGuides;
+    float homepointCost = 1.0f;
+    float survivalGuideCost = 1.0f;
+};
+
+float ResolveSyntheticTypeCost(const WorldGraph& graph, const std::string& type) {
+    float best = std::numeric_limits<float>::infinity();
+    for (const WorldConnection& c : graph.connections) {
+        if (c.type != type) {
+            continue;
+        }
+        const float cost = std::max(0.01f, c.cost);
+        if (cost < best) {
+            best = cost;
+        }
+    }
+    if (!std::isfinite(best)) {
+        return 1.0f;
+    }
+    return best;
+}
+
+SyntheticWarpNetworks BuildSyntheticWarpNetworks(const WorldGraph& graph) {
+    SyntheticWarpNetworks nets;
+
+    const HomePointIndex homepoints = BuildHomePointIndex(graph);
+    for (const auto& entry : homepoints) {
+        std::vector<WarpAnchor>& anchors = nets.homepoints[entry.first];
+        anchors.reserve(entry.second.size());
+        for (const HomePointAnchor& hp : entry.second) {
+            anchors.push_back(WarpAnchor{entry.first, hp.x, hp.y, hp.z});
+        }
+    }
+
+    for (const WorldConnection& c : graph.connections) {
+        if (c.type != "survival_guide") {
+            continue;
+        }
+        nets.survivalGuides[c.fromZoneId].push_back(WarpAnchor{c.fromZoneId, c.fromX, c.fromY, c.fromZ});
+        nets.survivalGuides[c.toZoneId].push_back(WarpAnchor{c.toZoneId, c.toX, c.toY, c.toZ});
+    }
+
+    nets.homepointCost = ResolveSyntheticTypeCost(graph, "homepoint");
+    nets.survivalGuideCost = ResolveSyntheticTypeCost(graph, "survival_guide");
+    return nets;
+}
+
+const WarpAnchor* FindNearestAnchor(
+    const std::vector<WarpAnchor>& anchors,
+    float x,
+    float y,
+    float z)
+{
+    const WarpAnchor* best = nullptr;
+    float bestDist = std::numeric_limits<float>::infinity();
+    for (const WarpAnchor& a : anchors) {
+        const float dist = Distance3(x, y, z, a.x, a.y, a.z);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = &a;
+        }
+    }
+    return best;
+}
+
+float WarpTypePriorityPenalty(const std::string& type) {
+    if (type == "homepoint") {
+        return 0.0f;
+    }
+    if (type == "survival_guide") {
+        return 0.05f;
+    }
+    if (type == "waypoint") {
+        return 0.10f;
+    }
+    if (type == "zone_line") {
+        return 50.0f;
+    }
+    return 10.0f;
+}
+
+bool HasEndpointWalkPath(
+    ZoneNavMeshCache* cache,
+    const std::filesystem::path& navMeshDir,
+    const std::string& zoneName,
+    const float fromPos[3],
+    const float toPos[3],
+    const WorldPathOptions& pathOptions)
+{
+    std::vector<WorldWalkWaypoint> unused;
+    return ComputeWalkLeg(cache, navMeshDir, zoneName, fromPos, toPos, pathOptions, &unused, nullptr);
+}
+
+bool IsEdgeEndpointReachable(
+    ZoneNavMeshCache* cache,
+    const WorldGraph& graph,
+    const WorldTarget& start,
+    const WorldTarget& end,
+    const WorldConnection& edge,
+    const std::filesystem::path& navMeshDir,
+    const WorldPathOptions& pathOptions,
+    std::unordered_map<std::string, bool>* reachabilityCache,
+    std::vector<std::string>* outWarnings)
+{
+    if (navMeshDir.empty()) {
+        return true;
+    }
+
+    auto checkLeg = [&](int zoneId, const float fromPos[3], const float toPos[3], const std::string& cachePrefix) {
+        const auto zoneIt = graph.zonesById.find(zoneId);
+        if (zoneIt == graph.zonesById.end()) {
+            if (outWarnings) {
+                outWarnings->push_back("route references unknown zone id while validating endpoint walk leg");
+            }
+            return false;
+        }
+
+        std::ostringstream key;
+        key << cachePrefix << ':' << zoneId << ':'
+            << fromPos[0] << ',' << fromPos[1] << ',' << fromPos[2] << ':'
+            << toPos[0] << ',' << toPos[1] << ',' << toPos[2];
+
+        const std::string cacheKey = key.str();
+        const auto cacheIt = reachabilityCache->find(cacheKey);
+        if (cacheIt != reachabilityCache->end()) {
+            return cacheIt->second;
+        }
+
+        const bool ok = HasEndpointWalkPath(
+            cache,
+            navMeshDir,
+            zoneIt->second.name,
+            fromPos,
+            toPos,
+            pathOptions);
+        (*reachabilityCache)[cacheKey] = ok;
+        return ok;
+    };
+
+    const float startPos[3] = {start.npc.posX, start.npc.posY, start.npc.posZ};
+    const float edgeFrom[3] = {edge.fromX, edge.fromY, edge.fromZ};
+    if (edge.fromZoneId == start.npc.zoneId) {
+        if (!checkLeg(start.npc.zoneId, startPos, edgeFrom, "start")) {
+            return false;
+        }
+    }
+
+    const float edgeTo[3] = {edge.toX, edge.toY, edge.toZ};
+    const float endPos[3] = {end.npc.posX, end.npc.posY, end.npc.posZ};
+    if (edge.toZoneId == end.npc.zoneId) {
+        if (!checkLeg(end.npc.zoneId, edgeTo, endPos, "end")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::vector<WorldConnection> BuildSyntheticOutgoingEdges(
+    const SyntheticWarpNetworks& nets,
+    const WorldTarget& start,
+    const WorldTarget& end,
+    int fromZoneId)
+{
+    std::vector<WorldConnection> out;
+
+    const auto addGlobalEdges = [&](const std::string& type, const WarpAnchorByZone& byZone, float cost) {
+        const auto fromIt = byZone.find(fromZoneId);
+        if (fromIt == byZone.end() || fromIt->second.empty()) {
+            return;
+        }
+
+        const WarpAnchor* defaultFrom = &fromIt->second.front();
+        const WarpAnchor* startFrom = FindNearestAnchor(
+            fromIt->second,
+            start.npc.posX,
+            start.npc.posY,
+            start.npc.posZ);
+
+        for (const auto& entry : byZone) {
+            const int toZoneId = entry.first;
+            if (toZoneId == fromZoneId || entry.second.empty()) {
+                continue;
+            }
+
+            const WarpAnchor* fromAnchor = defaultFrom;
+            if (fromZoneId == start.npc.zoneId && startFrom) {
+                fromAnchor = startFrom;
+            }
+
+            const WarpAnchor* toAnchor = &entry.second.front();
+            if (toZoneId == end.npc.zoneId) {
+                const WarpAnchor* nearestEnd = FindNearestAnchor(
+                    entry.second,
+                    end.npc.posX,
+                    end.npc.posY,
+                    end.npc.posZ);
+                if (nearestEnd) {
+                    toAnchor = nearestEnd;
+                }
+            }
+
+            WorldConnection edge;
+            edge.id = -1;
+            edge.type = type;
+            edge.fromZoneId = fromZoneId;
+            edge.fromX = fromAnchor->x;
+            edge.fromY = fromAnchor->y;
+            edge.fromZ = fromAnchor->z;
+            edge.toZoneId = toZoneId;
+            edge.toX = toAnchor->x;
+            edge.toY = toAnchor->y;
+            edge.toZ = toAnchor->z;
+            edge.cost = cost;
+            edge.meta = "global_" + type + "_network";
+            out.push_back(std::move(edge));
+        }
+    };
+
+    addGlobalEdges("homepoint", nets.homepoints, nets.homepointCost);
+    addGlobalEdges("survival_guide", nets.survivalGuides, nets.survivalGuideCost);
+    return out;
+}
+
 std::vector<WorldConnection> BuildStepCandidates(
     const WorldGraph& graph,
     const WorldRouteStep& step,
@@ -873,7 +1108,9 @@ std::optional<WorldRoute> FindWorldRoute(
     const WorldGraph& graph,
     const WorldTarget& start,
     const WorldTarget& end,
-    std::vector<std::string>* outWarnings)
+    std::vector<std::string>* outWarnings,
+    const std::filesystem::path& navMeshDir,
+    const WorldPathOptions& pathOptions)
 {
     if (start.npc.zoneId == end.npc.zoneId) {
         WorldRoute route;
@@ -890,7 +1127,13 @@ std::optional<WorldRoute> FindWorldRoute(
 
     std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> queue;
     std::unordered_map<int, float> bestCost;
-    std::unordered_map<int, std::pair<int, std::size_t>> previous;
+    std::unordered_map<int, std::pair<int, WorldConnection>> previous;
+
+    ZoneNavMeshCache navCache;
+    std::unordered_map<std::string, bool> reachabilityCache;
+    const SyntheticWarpNetworks syntheticNets = BuildSyntheticWarpNetworks(graph);
+    bool rejectedStartEdges = false;
+    bool rejectedEndEdges = false;
 
     queue.push({start.npc.zoneId, 0.0f});
     bestCost[start.npc.zoneId] = 0.0f;
@@ -909,24 +1152,83 @@ std::optional<WorldRoute> FindWorldRoute(
 
         const auto outgoingIt = graph.outgoingByZoneId.find(current.zoneId);
         if (outgoingIt == graph.outgoingByZoneId.end()) {
-            continue;
+            // Keep searching because this zone may still have synthetic global warp edges.
         }
 
-        for (std::size_t edgeIndex : outgoingIt->second) {
-            const WorldConnection& connection = graph.connections[edgeIndex];
-            const float nextCost = current.cost + std::max(0.01f, connection.cost);
+        std::vector<WorldConnection> outgoing;
+        if (outgoingIt != graph.outgoingByZoneId.end()) {
+            outgoing.reserve(outgoingIt->second.size());
+            for (std::size_t edgeIndex : outgoingIt->second) {
+                outgoing.push_back(graph.connections[edgeIndex]);
+            }
+        }
+
+        std::vector<WorldConnection> synthetic = BuildSyntheticOutgoingEdges(
+            syntheticNets,
+            start,
+            end,
+            current.zoneId);
+        outgoing.insert(outgoing.end(), synthetic.begin(), synthetic.end());
+
+        for (const WorldConnection& connection : outgoing) {
+            if (!IsEdgeEndpointReachable(
+                    &navCache,
+                    graph,
+                    start,
+                    end,
+                    connection,
+                    navMeshDir,
+                    pathOptions,
+                    &reachabilityCache,
+                    outWarnings)) {
+                if (connection.fromZoneId == start.npc.zoneId) {
+                    rejectedStartEdges = true;
+                }
+                if (connection.toZoneId == end.npc.zoneId) {
+                    rejectedEndEdges = true;
+                }
+                continue;
+            }
+
+            float nextCost = current.cost + std::max(0.01f, connection.cost);
+            nextCost += WarpTypePriorityPenalty(connection.type);
+            if (connection.fromZoneId == start.npc.zoneId) {
+                nextCost += Distance3(
+                    start.npc.posX,
+                    start.npc.posY,
+                    start.npc.posZ,
+                    connection.fromX,
+                    connection.fromY,
+                    connection.fromZ);
+            }
+            if (connection.toZoneId == end.npc.zoneId) {
+                nextCost += Distance3(
+                    connection.toX,
+                    connection.toY,
+                    connection.toZ,
+                    end.npc.posX,
+                    end.npc.posY,
+                    end.npc.posZ);
+            }
+
             const auto nextBestIt = bestCost.find(connection.toZoneId);
             if (nextBestIt != bestCost.end() && nextCost >= nextBestIt->second) {
                 continue;
             }
 
             bestCost[connection.toZoneId] = nextCost;
-            previous[connection.toZoneId] = {current.zoneId, edgeIndex};
+            previous[connection.toZoneId] = {current.zoneId, connection};
             queue.push({connection.toZoneId, nextCost});
         }
     }
 
     if (bestCost.find(end.npc.zoneId) == bestCost.end()) {
+        if (rejectedStartEdges && outWarnings) {
+            outWarnings->push_back("all start-zone exits were rejected by endpoint walk validation");
+        }
+        if (rejectedEndEdges && outWarnings) {
+            outWarnings->push_back("all end-zone entries were rejected by endpoint walk validation");
+        }
         if (outWarnings) outWarnings->push_back("no zone route found from " + start.npc.zoneName + " to " + end.npc.zoneName);
         return std::nullopt;
     }
@@ -941,9 +1243,8 @@ std::optional<WorldRoute> FindWorldRoute(
         }
 
         const int prevZone = prevIt->second.first;
-        const std::size_t edgeIndex = prevIt->second.second;
         WorldRouteStep step;
-        step.connection = graph.connections[edgeIndex];
+        step.connection = prevIt->second.second;
         step.fromZoneName = graph.zonesById.count(prevZone) ? graph.zonesById.at(prevZone).name : std::to_string(prevZone);
         step.toZoneName = graph.zonesById.count(zoneId) ? graph.zonesById.at(zoneId).name : std::to_string(zoneId);
         reversedSteps.push_back(std::move(step));

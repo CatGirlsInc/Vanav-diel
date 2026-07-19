@@ -43,6 +43,7 @@ std::string FormatMatchListText(const std::string& query, const std::vector<Worl
     for (std::size_t i = 0; i < matches.size(); ++i) {
         const WorldTargetMatch& m = matches[i];
         out << "  [" << i << "] " << m.npc.zoneName << " - " << m.npc.name
+            << " at (" << m.npc.posX << ", " << m.npc.posY << ", " << m.npc.posZ << ")"
             << " (label=\"" << m.matchedLabel << "\", kind=" << m.matchKind
             << ", score=" << m.matchScore << ")\n";
     }
@@ -67,7 +68,10 @@ bool ResolveTargetForRouteRequest(
     WorldTarget* outTarget,
     std::string* outError)
 {
-    const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(graph, query, 20);
+    const std::size_t maxMatches = forcedIndex >= 0
+        ? static_cast<std::size_t>(forcedIndex) + 1
+        : 20;
+    const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(graph, query, maxMatches);
     if (matches.empty()) {
         if (outError) {
             std::ostringstream msg;
