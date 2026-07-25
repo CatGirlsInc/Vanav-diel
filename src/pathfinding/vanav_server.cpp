@@ -386,6 +386,9 @@ std::string ProcessApiRequest(
                 << "\"name\":\"" << JsonEscape(m.npc.name) << "\"," 
                 << "\"matched_label\":\"" << JsonEscape(m.matchedLabel) << "\"," 
                 << "\"zone_id\":" << m.npc.zoneId << ','
+                << "\"pos_x\":" << m.npc.posX << ','
+                << "\"pos_y\":" << m.npc.posY << ','
+                << "\"pos_z\":" << m.npc.posZ << ','
                 << "\"npcid\":" << m.npc.npcid
                 << "}";
         }

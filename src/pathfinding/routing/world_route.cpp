@@ -10,9 +10,10 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <unordered_map>
 #include <queue>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <DetourAlloc.h>
 #include <DetourNavMesh.h>
@@ -385,6 +386,11 @@ struct HomePointAnchor {
 
 using HomePointIndex = std::unordered_map<int, std::vector<HomePointAnchor>>;
 
+bool IsPlaceholderHomePointCoord(float x, float y, float z) {
+    constexpr float kEpsilon = 0.001f;
+    return std::fabs(x) <= kEpsilon && std::fabs(y) <= kEpsilon && std::fabs(z) <= kEpsilon;
+}
+
 std::optional<int> ParseHomePointNumber(const std::string& text) {
     std::size_t hashPos = text.find('#');
     if (hashPos == std::string::npos || hashPos + 1 >= text.size()) {
@@ -421,7 +427,36 @@ HomePointIndex BuildHomePointIndex(const WorldGraph& graph) {
 
         index[npc.zoneId].push_back(HomePointAnchor{*number, npc.posX, npc.posY, npc.posZ});
     }
+
+    // Some DBs include placeholder HP rows at (0,0,0). If a zone has at least one
+    // real HP anchor, drop placeholders so routing does not target non-existent HPs.
+    for (auto& entry : index) {
+        std::vector<HomePointAnchor>& anchors = entry.second;
+        const bool hasRealAnchor = std::any_of(anchors.begin(), anchors.end(), [](const HomePointAnchor& hp) {
+            return !IsPlaceholderHomePointCoord(hp.x, hp.y, hp.z);
+        });
+        if (!hasRealAnchor) {
+            continue;
+        }
+
+        anchors.erase(
+            std::remove_if(anchors.begin(), anchors.end(), [](const HomePointAnchor& hp) {
+                return IsPlaceholderHomePointCoord(hp.x, hp.y, hp.z);
+            }),
+            anchors.end());
+    }
+
     return index;
+}
+
+bool ZoneHasRealHomePointAnchor(const HomePointIndex& index, int zoneId) {
+    const auto it = index.find(zoneId);
+    if (it == index.end()) {
+        return false;
+    }
+    return std::any_of(it->second.begin(), it->second.end(), [](const HomePointAnchor& hp) {
+        return !IsPlaceholderHomePointCoord(hp.x, hp.y, hp.z);
+    });
 }
 
 std::optional<int> FindNearestHomePointNumber(
@@ -477,6 +512,10 @@ std::string FormatHomePointHop(const std::optional<int>& fromNumber, const std::
 
 bool IsMultiAnchorWarpType(const std::string& type) {
     return type == "homepoint" || type == "waypoint";
+}
+
+bool IsDirectWarpType(const std::string& type) {
+    return type == "homepoint" || type == "survival_guide" || type == "waypoint";
 }
 
 float Distance3(const float ax, const float ay, const float az,
@@ -576,6 +615,9 @@ float WarpTypePriorityPenalty(const std::string& type) {
     if (type == "zone_line") {
         return 50.0f;
     }
+    if (type == "zone_exit") {
+        return 15.0f;
+    }
     return 10.0f;
 }
 
@@ -670,22 +712,22 @@ std::vector<WorldConnection> BuildSyntheticOutgoingEdges(
             return;
         }
 
-        const WarpAnchor* defaultFrom = &fromIt->second.front();
-        const WarpAnchor* startFrom = FindNearestAnchor(
-            fromIt->second,
-            start.npc.posX,
-            start.npc.posY,
-            start.npc.posZ);
+        std::vector<const WarpAnchor*> fromCandidates;
+        if (fromZoneId == start.npc.zoneId) {
+            // Emit all local anchors from the start zone so reachability filtering
+            // and scoring can select the closest reachable start anchor.
+            fromCandidates.reserve(fromIt->second.size());
+            for (const WarpAnchor& anchor : fromIt->second) {
+                fromCandidates.push_back(&anchor);
+            }
+        } else {
+            fromCandidates.push_back(&fromIt->second.front());
+        }
 
         for (const auto& entry : byZone) {
             const int toZoneId = entry.first;
             if (toZoneId == fromZoneId || entry.second.empty()) {
                 continue;
-            }
-
-            const WarpAnchor* fromAnchor = defaultFrom;
-            if (fromZoneId == start.npc.zoneId && startFrom) {
-                fromAnchor = startFrom;
             }
 
             const WarpAnchor* toAnchor = &entry.second.front();
@@ -700,26 +742,68 @@ std::vector<WorldConnection> BuildSyntheticOutgoingEdges(
                 }
             }
 
-            WorldConnection edge;
-            edge.id = -1;
-            edge.type = type;
-            edge.fromZoneId = fromZoneId;
-            edge.fromX = fromAnchor->x;
-            edge.fromY = fromAnchor->y;
-            edge.fromZ = fromAnchor->z;
-            edge.toZoneId = toZoneId;
-            edge.toX = toAnchor->x;
-            edge.toY = toAnchor->y;
-            edge.toZ = toAnchor->z;
-            edge.cost = cost;
-            edge.meta = "global_" + type + "_network";
-            out.push_back(std::move(edge));
+            for (const WarpAnchor* fromAnchor : fromCandidates) {
+                if (!fromAnchor) {
+                    continue;
+                }
+
+                WorldConnection edge;
+                edge.id = -1;
+                edge.type = type;
+                edge.fromZoneId = fromZoneId;
+                edge.fromX = fromAnchor->x;
+                edge.fromY = fromAnchor->y;
+                edge.fromZ = fromAnchor->z;
+                edge.toZoneId = toZoneId;
+                edge.toX = toAnchor->x;
+                edge.toY = toAnchor->y;
+                edge.toZ = toAnchor->z;
+                edge.cost = cost;
+                edge.meta = "global_" + type + "_network";
+                out.push_back(std::move(edge));
+            }
         }
     };
 
     addGlobalEdges("homepoint", nets.homepoints, nets.homepointCost);
     addGlobalEdges("survival_guide", nets.survivalGuides, nets.survivalGuideCost);
     return out;
+}
+
+std::vector<WorldConnection> ExpandStartZoneHomepointDepartures(
+    const std::vector<WorldConnection>& outgoing,
+    const SyntheticWarpNetworks& nets,
+    const WorldTarget& start,
+    int fromZoneId)
+{
+    if (fromZoneId != start.npc.zoneId) {
+        return outgoing;
+    }
+
+    const auto hpIt = nets.homepoints.find(fromZoneId);
+    if (hpIt == nets.homepoints.end() || hpIt->second.empty()) {
+        return outgoing;
+    }
+
+    std::vector<WorldConnection> expanded;
+    expanded.reserve(outgoing.size() * hpIt->second.size());
+
+    for (const WorldConnection& edge : outgoing) {
+        if (edge.type != "homepoint") {
+            expanded.push_back(edge);
+            continue;
+        }
+
+        for (const WarpAnchor& hp : hpIt->second) {
+            WorldConnection candidate = edge;
+            candidate.fromX = hp.x;
+            candidate.fromY = hp.y;
+            candidate.fromZ = hp.z;
+            expanded.push_back(std::move(candidate));
+        }
+    }
+
+    return expanded;
 }
 
 std::vector<WorldConnection> BuildStepCandidates(
@@ -741,6 +825,7 @@ std::vector<WorldConnection> BuildStepCandidates(
     }
 
     constexpr float kCostEpsilon = 0.0001f;
+    constexpr float kPosEpsilon = 0.001f;
     for (const std::size_t edgeIndex : outIt->second) {
         const WorldConnection& edge = graph.connections[edgeIndex];
         if (edge.type != step.connection.type) {
@@ -753,6 +838,32 @@ std::vector<WorldConnection> BuildStepCandidates(
             continue;
         }
         candidates.push_back(edge);
+    }
+
+    const auto sameCandidate = [&](const WorldConnection& a, const WorldConnection& b) {
+        return a.type == b.type &&
+               a.fromZoneId == b.fromZoneId &&
+               a.toZoneId == b.toZoneId &&
+               std::fabs(a.cost - b.cost) <= kCostEpsilon &&
+               std::fabs(a.fromX - b.fromX) <= kPosEpsilon &&
+               std::fabs(a.fromY - b.fromY) <= kPosEpsilon &&
+               std::fabs(a.fromZ - b.fromZ) <= kPosEpsilon &&
+               std::fabs(a.toX - b.toX) <= kPosEpsilon &&
+               std::fabs(a.toY - b.toY) <= kPosEpsilon &&
+               std::fabs(a.toZ - b.toZ) <= kPosEpsilon;
+    };
+
+    bool hasRouteEdge = false;
+    for (const WorldConnection& candidate : candidates) {
+        if (sameCandidate(candidate, step.connection)) {
+            hasRouteEdge = true;
+            break;
+        }
+    }
+    if (!hasRouteEdge) {
+        // Keep the actual route-selected edge as an anchor candidate so
+        // post-processing does not regress to DB default anchors (for example HP#1).
+        candidates.push_back(step.connection);
     }
 
     if (candidates.empty()) {
@@ -780,6 +891,15 @@ std::vector<WorldConnection> SelectBestAnchorChain(
     candidates.reserve(route.steps.size());
     for (const WorldRouteStep& step : route.steps) {
         candidates.push_back(BuildStepCandidates(graph, step, outWarnings));
+    }
+
+    if (!candidates.empty() && route.steps[0].connection.type == "homepoint") {
+        const WorldConnection& selectedFirst = route.steps[0].connection;
+        for (WorldConnection& c : candidates[0]) {
+            c.fromX = selectedFirst.fromX;
+            c.fromY = selectedFirst.fromY;
+            c.fromZ = selectedFirst.fromZ;
+        }
     }
 
     std::vector<std::vector<float>> dp(route.steps.size());
@@ -1131,6 +1251,7 @@ std::optional<WorldRoute> FindWorldRoute(
 
     ZoneNavMeshCache navCache;
     std::unordered_map<std::string, bool> reachabilityCache;
+    const HomePointIndex homePointIndex = BuildHomePointIndex(graph);
     const SyntheticWarpNetworks syntheticNets = BuildSyntheticWarpNetworks(graph);
     bool rejectedStartEdges = false;
     bool rejectedEndEdges = false;
@@ -1169,8 +1290,50 @@ std::optional<WorldRoute> FindWorldRoute(
             end,
             current.zoneId);
         outgoing.insert(outgoing.end(), synthetic.begin(), synthetic.end());
+        outgoing = ExpandStartZoneHomepointDepartures(
+            outgoing,
+            syntheticNets,
+            start,
+            current.zoneId);
+
+        std::unordered_set<std::string> directWarpTypesToEnd;
+        float bestDirectWarpStartScore = std::numeric_limits<float>::infinity();
+        for (const WorldConnection& connection : outgoing) {
+            if (connection.toZoneId == end.npc.zoneId && IsDirectWarpType(connection.type)) {
+                directWarpTypesToEnd.insert(connection.type);
+
+                float directScore = std::max(0.01f, connection.cost);
+                directScore += WarpTypePriorityPenalty(connection.type);
+                if (connection.fromZoneId == start.npc.zoneId) {
+                    directScore += Distance3(
+                        start.npc.posX,
+                        start.npc.posY,
+                        start.npc.posZ,
+                        connection.fromX,
+                        connection.fromY,
+                        connection.fromZ);
+                }
+                directScore += Distance3(
+                    connection.toX,
+                    connection.toY,
+                    connection.toZ,
+                    end.npc.posX,
+                    end.npc.posY,
+                    end.npc.posZ);
+                bestDirectWarpStartScore = std::min(bestDirectWarpStartScore, directScore);
+            }
+        }
 
         for (const WorldConnection& connection : outgoing) {
+            if (connection.type == "homepoint") {
+                const bool fromHasReal = ZoneHasRealHomePointAnchor(homePointIndex, connection.fromZoneId);
+                const bool toHasReal = ZoneHasRealHomePointAnchor(homePointIndex, connection.toZoneId);
+                if ((fromHasReal && IsPlaceholderHomePointCoord(connection.fromX, connection.fromY, connection.fromZ)) ||
+                    (toHasReal && IsPlaceholderHomePointCoord(connection.toX, connection.toY, connection.toZ))) {
+                    continue;
+                }
+            }
+
             if (!IsEdgeEndpointReachable(
                     &navCache,
                     graph,
@@ -1192,6 +1355,35 @@ std::optional<WorldRoute> FindWorldRoute(
 
             float nextCost = current.cost + std::max(0.01f, connection.cost);
             nextCost += WarpTypePriorityPenalty(connection.type);
+            if (connection.fromZoneId == start.npc.zoneId &&
+                connection.toZoneId != end.npc.zoneId &&
+                IsDirectWarpType(connection.type) &&
+                directWarpTypesToEnd.find(connection.type) != directWarpTypesToEnd.end()) {
+                // If the start zone already has a direct warp of this type to the
+                // destination zone, strongly discourage same-type detours.
+                nextCost += 40.0f;
+            }
+            if (connection.fromZoneId == start.npc.zoneId &&
+                connection.toZoneId != end.npc.zoneId &&
+                std::isfinite(bestDirectWarpStartScore)) {
+                // Mixed-type detours can look artificially cheap because intermediate
+                // in-zone walks are accounted for after zone-sequence selection.
+                // Lift non-direct start edges so they do not undercut an available
+                // direct destination warp purely due this undercounting.
+                const float partialStartScore = std::max(0.01f, connection.cost)
+                    + WarpTypePriorityPenalty(connection.type)
+                    + Distance3(
+                        start.npc.posX,
+                        start.npc.posY,
+                        start.npc.posZ,
+                        connection.fromX,
+                        connection.fromY,
+                        connection.fromZ);
+                const float lift = bestDirectWarpStartScore - partialStartScore + 1.0f;
+                if (lift > 0.0f) {
+                    nextCost += std::min(120.0f, lift);
+                }
+            }
             if (connection.fromZoneId == start.npc.zoneId) {
                 nextCost += Distance3(
                     start.npc.posX,
