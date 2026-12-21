@@ -5,8 +5,6 @@
 #include <DetourNavMeshBuilder.h>
 #include <Recast.h>
 
-#include "../postprocessing/navmesh_postprocessing.h"
-
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -38,6 +36,7 @@ struct ConnectivityStats {
     int totalPolys = 0;
     int largestComponentPolys = 0;
     int components = 0;
+    bool success = true;
 };
 
 int NextPow2(int v)
@@ -57,13 +56,7 @@ int ILog2(int v)
     return r;
 }
 
-int ComputeAdaptiveDeadPruneMinKeepPolys(int totalPolys, int baseMinKeepPolys)
-{
-    const int adaptiveBySize = std::max(0, totalPolys / 200); // 0.5%
-    return std::max(baseMinKeepPolys, adaptiveBySize);
-}
-
-ConnectivityStats ComputeConnectivityStats(const dtNavMesh* navMesh)
+ConnectivityStats ComputeConnectivityStats(dtNavMesh* navMesh, int minComponentPolys)
 {
     ConnectivityStats stats{};
     std::vector<dtPolyRef> refs;
@@ -71,7 +64,7 @@ ConnectivityStats ComputeConnectivityStats(const dtNavMesh* navMesh)
 
     const int maxTiles = navMesh->getMaxTiles();
     for (int ti = 0; ti < maxTiles; ++ti) {
-        const dtMeshTile* tile = navMesh->getTile(ti);
+        const dtMeshTile* tile = static_cast<const dtNavMesh*>(navMesh)->getTile(ti);
         if (!tile || !tile->header) continue;
 
         for (int pi = 0; pi < tile->header->polyCount; ++pi) {
@@ -95,6 +88,7 @@ ConnectivityStats ComputeConnectivityStats(const dtNavMesh* navMesh)
     std::vector<char> visited(refs.size(), 0);
     std::vector<int> queue;
     queue.reserve(refs.size());
+    std::vector<std::vector<int>> components;
 
     for (int i = 0; i < static_cast<int>(refs.size()); ++i) {
         if (visited[i]) continue;
@@ -129,6 +123,21 @@ ConnectivityStats ComputeConnectivityStats(const dtNavMesh* navMesh)
         if (compSize > stats.largestComponentPolys) {
             stats.largestComponentPolys = compSize;
         }
+        components.push_back(queue);
+    }
+
+    if (minComponentPolys > 0) {
+        for (const auto& component : components) {
+            if (static_cast<int>(component.size()) >= minComponentPolys ||
+                static_cast<int>(component.size()) == stats.largestComponentPolys) continue;
+            for (const int index : component) {
+                if (dtStatusFailed(navMesh->setPolyFlags(refs[index], 0))) {
+                    std::cerr << "Failed to prune tiled navmesh polygon\n";
+                    stats.success = false;
+                    return stats;
+                }
+            }
+        }
     }
 
     return stats;
@@ -159,7 +168,7 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
     base.ch = cfg.ch;
     base.walkableSlopeAngle = cfg.slopeAngle;
     base.walkableHeight = static_cast<int>(std::ceil(cfg.agentHeight / cfg.ch));
-    base.walkableClimb = static_cast<int>(std::ceil(cfg.agentClimb / cfg.ch));
+    base.walkableClimb = static_cast<int>(std::floor(cfg.agentClimb / cfg.ch));
     base.walkableRadius = static_cast<int>(std::ceil(cfg.agentRadius / base.cs));
     base.maxEdgeLen = static_cast<int>(cfg.edgeMaxLen / base.cs);
     base.maxSimplificationError = cfg.edgeMaxError;
@@ -218,12 +227,43 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
               << params.maxPolys << ")\n";
 
     int builtTiles = 0;
+    const int borderSize = base.walkableRadius + 3;
+    const float tileWorldSize = tileSize * base.cs;
+    const float borderWorldSize = borderSize * base.cs;
+    std::vector<std::vector<int>> tileTriangles(static_cast<std::size_t>(expectedTiles));
+    for (int tri = 0; tri < nTris; ++tri) {
+        const float* a = &verts[tris[tri * 3] * 3];
+        const float* b = &verts[tris[tri * 3 + 1] * 3];
+        const float* c = &verts[tris[tri * 3 + 2] * 3];
+        const float minX = std::min({a[0], b[0], c[0]});
+        const float maxX = std::max({a[0], b[0], c[0]});
+        const float minZ = std::min({a[2], b[2], c[2]});
+        const float maxZ = std::max({a[2], b[2], c[2]});
+        const int firstX = std::clamp(static_cast<int>(
+            std::ceil((minX - borderWorldSize - bmin[0]) / tileWorldSize)) - 1, 0, tw - 1);
+        const int lastX = std::clamp(static_cast<int>(
+            std::floor((maxX + borderWorldSize - bmin[0]) / tileWorldSize)), 0, tw - 1);
+        const int firstY = std::clamp(static_cast<int>(
+            std::ceil((minZ - borderWorldSize - bmin[2]) / tileWorldSize)) - 1, 0, th - 1);
+        const int lastY = std::clamp(static_cast<int>(
+            std::floor((maxZ + borderWorldSize - bmin[2]) / tileWorldSize)), 0, th - 1);
+        for (int ty = firstY; ty <= lastY; ++ty) {
+            for (int tx = firstX; tx <= lastX; ++tx) {
+                tileTriangles[static_cast<std::size_t>(ty * tw + tx)].push_back(tri);
+            }
+        }
+    }
+    std::vector<unsigned char> allAreas(static_cast<std::size_t>(nTris), RC_NULL_AREA);
+    rcMarkWalkableTriangles(&ctx, base.walkableSlopeAngle,
+                            verts, nVerts, tris, nTris, allAreas.data());
 
     for (int ty = 0; ty < th; ++ty) {
         for (int tx = 0; tx < tw; ++tx) {
+            const auto& triangleIndices = tileTriangles[static_cast<std::size_t>(ty * tw + tx)];
+            if (triangleIndices.empty()) continue;
             rcConfig rc = base;
             rc.tileSize = tileSize;
-            rc.borderSize = rc.walkableRadius + 3;
+            rc.borderSize = borderSize;
             rc.width = rc.tileSize + rc.borderSize * 2;
             rc.height = rc.tileSize + rc.borderSize * 2;
 
@@ -243,11 +283,16 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
                 return false;
             }
 
-            std::vector<unsigned char> triAreas(static_cast<std::size_t>(nTris), RC_NULL_AREA);
-            rcMarkWalkableTriangles(&ctx, rc.walkableSlopeAngle,
-                                    verts, nVerts, tris, nTris, triAreas.data());
-            if (!rcRasterizeTriangles(&ctx, verts, nVerts, tris, triAreas.data(),
-                                      nTris, *b.hf, rc.walkableClimb)) {
+            std::vector<int> localTris;
+            std::vector<unsigned char> triAreas;
+            localTris.reserve(triangleIndices.size() * 3);
+            triAreas.reserve(triangleIndices.size());
+            for (const int tri : triangleIndices) {
+                localTris.insert(localTris.end(), tris + tri * 3, tris + tri * 3 + 3);
+                triAreas.push_back(allAreas[static_cast<std::size_t>(tri)]);
+            }
+            if (!rcRasterizeTriangles(&ctx, verts, nVerts, localTris.data(), triAreas.data(),
+                                      static_cast<int>(triangleIndices.size()), *b.hf, rc.walkableClimb)) {
                 std::cerr << "rcRasterizeTriangles failed (tile " << tx << "," << ty << ")\n";
                 dtFreeNavMesh(navMesh);
                 return false;
@@ -296,10 +341,6 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
                 std::cerr << "rcBuildPolyMesh failed (tile " << tx << "," << ty << ")\n";
                 dtFreeNavMesh(navMesh);
                 return false;
-            }
-
-            if (navMinComponentPolys > 0) {
-                PruneSmallNavPolyComponents(*b.pmesh, navMinComponentPolys);
             }
 
             b.dmesh = rcAllocPolyMeshDetail();
@@ -372,7 +413,12 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
         return false;
     }
 
-    const ConnectivityStats conn = ComputeConnectivityStats(navMesh);
+    if (navMinComponentPolys > 0 &&
+        !ComputeConnectivityStats(navMesh, navMinComponentPolys).success) {
+        dtFreeNavMesh(navMesh);
+        return false;
+    }
+    const ConnectivityStats conn = ComputeConnectivityStats(navMesh, 0);
     const float largestRatio = (conn.totalPolys > 0)
         ? static_cast<float>(conn.largestComponentPolys) / static_cast<float>(conn.totalPolys)
         : 0.0f;
@@ -381,27 +427,6 @@ bool GenerateTiledNavMesh(const ObjMesh&     mesh,
               << conn.largestComponentPolys << "/" << conn.totalPolys
               << " polys across " << conn.components << " components"
               << " (ratio=" << largestRatio << ")\n";
-
-    if (cfg.pruneDeadComponents && !cfg.deadPruneAnchors.empty()) {
-        const float edgeMargin = static_cast<float>(tileSize) * base.cs * 0.25f;
-        const float extents[3] = {cfg.deadPruneSnapRadius,
-                                  cfg.deadPruneSnapRadius * 3.0f,
-                                  cfg.deadPruneSnapRadius};
-        const int minKeepPolys = ComputeAdaptiveDeadPruneMinKeepPolys(
-            conn.totalPolys, cfg.deadPruneMinKeepPolys);
-        const DeadComponentPruneStats dps = PruneDeadNavMeshComponentsSafeInterior(
-            navMesh, cfg.deadPruneAnchors, extents, minKeepPolys,
-            edgeMargin);
-        if (dps.totalComponents > 0) {
-            std::cerr << "  [tiled dead prune] kept " << dps.keptPolys
-                      << " polys across " << dps.keptComponents << "/"
-                      << dps.totalComponents << " components"
-                      << " (pruned=" << dps.prunedPolys << " polys in "
-                      << dps.prunedComponents << " components"
-                      << ", edgeMargin=" << edgeMargin
-                      << ", minKeepPolys=" << minKeepPolys << ")\n";
-        }
-    }
 
     *outNavMesh = navMesh;
     return true;

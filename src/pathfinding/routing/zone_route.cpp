@@ -499,48 +499,17 @@ SteeringStats ApplyWallMarginSteering(dtNavMeshQuery*       query,
     return stats;
 }
 
-bool FindNearestPolyPreferFloor(dtNavMeshQuery*       query,
+bool FindNearestPoly(dtNavMeshQuery*       query,
                                 const dtQueryFilter&  filter,
                                 const float*          point,
                                 const float           halfExtents[3],
                                 dtPolyRef*            outRef,
                                 float                 outSnapped[3])
 {
-    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
-    const float maxHorizDistSq =
-        halfExtents[0] * halfExtents[0] + halfExtents[2] * halfExtents[2];
-
-    bool found = false;
-    float best[3] = {0.0f, 0.0f, 0.0f};
-    dtPolyRef bestRef = 0;
-    for (const float yOff : kProbeYOffset) {
-        const float probe[3] = {point[0], point[1] + yOff, point[2]};
-        dtPolyRef ref = 0;
-        float snapped[3] = {0.0f, 0.0f, 0.0f};
-        const dtStatus st =
-            query->findNearestPoly(probe, halfExtents, &filter, &ref, snapped);
-        if (dtStatusFailed(st) || ref == 0) continue;
-
-        const float dx = snapped[0] - point[0];
-        const float dz = snapped[2] - point[2];
-        const float horizDistSq = dx * dx + dz * dz;
-        if (horizDistSq > maxHorizDistSq) continue;
-
-        if (!found || snapped[1] < best[1]) {
-            found = true;
-            bestRef = ref;
-            best[0] = snapped[0];
-            best[1] = snapped[1];
-            best[2] = snapped[2];
-        }
-    }
-
-    if (!found) return false;
-    *outRef = bestRef;
-    outSnapped[0] = best[0];
-    outSnapped[1] = best[1];
-    outSnapped[2] = best[2];
-    return true;
+    *outRef = 0;
+    const dtStatus status =
+        query->findNearestPoly(point, halfExtents, &filter, outRef, outSnapped);
+    return dtStatusSucceed(status) && *outRef != 0;
 }
 
 } // namespace
@@ -636,7 +605,7 @@ std::vector<PathWaypoint> ComputePath(
     // Horizontal: 10 units (was 5), Vertical: 25 units (was 20).
     constexpr float halfExtents[3] = {10.0f, 25.0f, 10.0f};
     
-    if (!FindNearestPolyPreferFloor(query, filter, startPos, halfExtents,
+    if (!FindNearestPoly(query, filter, startPos, halfExtents,
                                     &startRef, snappedStart)) {
         std::cerr << "Could not find a polygon near the start position ("
                   << startPos[0] << ", " << startPos[1] << ", " << startPos[2] << ")\n";
@@ -644,7 +613,7 @@ std::vector<PathWaypoint> ComputePath(
         return {};
     }
 
-    if (!FindNearestPolyPreferFloor(query, filter, endPos, halfExtents,
+    if (!FindNearestPoly(query, filter, endPos, halfExtents,
                                     &endRef, snappedEnd)) {
         std::cerr << "Could not find a polygon near the end position ("
                   << endPos[0] << ", " << endPos[1] << ", " << endPos[2] << ")\n";

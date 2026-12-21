@@ -112,7 +112,7 @@ One of the most important architectural constraints is that Recast voxelization 
 
 ### Coordinate Context
 
-- FFXI world data is authored in a Z-up convention
+- FFXI collision coordinates use a Y-down convention
 - Recast/Detour operate in Y-up convention
 - The common transform between spaces is Rx(180 degrees): `Y -> -Y`, `Z -> -Z`
 
@@ -134,13 +134,15 @@ are not topologically equivalent, even if the final vertices appear to be in the
 
 ### `--revoxelize` Design Pattern
 
-The architecture includes a two-pass option (`--revoxelize`) to reconcile this:
+The converter retains a legacy two-pass option (`--revoxelize`):
 
 1. Build navmesh with standard conversion path and axis handling
 2. Extract transformed walkable geometry from the navmesh surface
 3. Re-voxelize in the target frame so Recast rebuilds topology there
 
-Net effect: improved portal topology/path smoothness while retaining compatibility with the conversion pipeline.
+The second pass is lossy: it lacks the original obstacle and detail geometry
+and re-erodes the first mesh. It can change heights and connectivity, and
+improved path smoothness is not guaranteed.
 
 ## Data and Artifact Boundaries
 

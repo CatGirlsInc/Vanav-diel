@@ -4,7 +4,7 @@
 //
 // Preprocessing pipeline applied before Recast voxelization:
 //   1. TransformMeshRx180  -- rotate into Y-up (optional; default on)
-//   2. NormalizeWinding    -- flip triangles to face upward
+//   2. NormalizeWinding    -- optionally flip triangles to face upward
 //   3. WeldVertices        -- merge near-coincident vertices within tolerance
 //   4. WeldShortEdges      -- collapse tiny residual seam edges (optional)
 //   5. PruneSmallComponents -- remove small disconnected islands (if enabled)
@@ -19,6 +19,7 @@
 #include "postprocessing/navmesh_postprocessing.h"
 #include "obj_to_mset_cli.h"
 #include "debugging/navmesh_debug_common.h"
+#include "json/connection_metadata.h"
 
 #include <DetourAlloc.h>
 #include <DetourNavMesh.h>
@@ -55,21 +56,12 @@ LoadZoneLineAnchors(const std::filesystem::path& objPath, bool flipYZ)
     std::error_code ec;
     if (!std::filesystem::exists(jsonPath, ec)) return anchors;
 
-    std::ifstream f(jsonPath);
-    if (!f) return anchors;
-    const std::string content((std::istreambuf_iterator<char>(f)),
-                               std::istreambuf_iterator<char>());
-
-    std::size_t pos = 0;
-    while ((pos = content.find("\"from_pos\"", pos)) != std::string::npos) {
-        const std::size_t lb = content.find('[', pos);
-        const std::size_t rb = content.find(']', lb != std::string::npos ? lb : pos);
-        if (lb == std::string::npos || rb == std::string::npos) { pos += 9; continue; }
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (std::sscanf(content.c_str() + lb + 1, " %f , %f , %f", &x, &y, &z) == 3) {
-            anchors.push_back({x, y, z});
-        }
-        pos = rb + 1;
+    vanav::json::ZoneConnectionData metadata;
+    if (!vanav::json::LoadZoneConnectionMetadata(jsonPath, &metadata)) {
+        return anchors;
+    }
+    for (const auto& connection : metadata.connections) {
+        anchors.push_back(connection.from);
     }
     if (flipYZ) {
         for (auto& a : anchors) {
@@ -93,6 +85,7 @@ int sqlite3_bind_int(sqlite3_stmt* pStmt, int col, int val);
 int sqlite3_bind_text(sqlite3_stmt* pStmt, int col, const char* val, int n, void(*destructor)(void*));
 int sqlite3_step(sqlite3_stmt* pStmt);
 int sqlite3_finalize(sqlite3_stmt* pStmt);
+const char* sqlite3_errmsg(sqlite3* db);
 double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol);
 int    sqlite3_column_int(sqlite3_stmt* pStmt, int iCol);
 const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol);
@@ -100,42 +93,53 @@ const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol);
 
 static constexpr int kSqlOk       = 0;
 static constexpr int kSqlRow      = 100;
+static constexpr int kSqlDone     = 101;
 static constexpr int kSqlReadonly = 0x00000001;
 
 // Loads all NPC positions from the DB in one JOIN query, keyed by the zone's
 // canon name (= OBJ filename stem, e.g. "abyssea_uleguerand").
 // Called once from main() so that no worker thread ever opens the DB.
 static std::shared_ptr<const std::unordered_map<std::string, std::vector<std::array<float, 3>>>>
-LoadAllNpcAnchorsByCanon(const std::filesystem::path& dbPath, bool flipYZ)
+LoadAllNpcAnchorsByCanon(const std::filesystem::path& dbPath)
 {
     auto map = std::make_shared<std::unordered_map<std::string, std::vector<std::array<float, 3>>>>();
     if (dbPath.empty()) return map;
 
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(dbPath.string().c_str(), &db, kSqlReadonly, nullptr) != kSqlOk)
-        return map;
+    if (sqlite3_open_v2(dbPath.string().c_str(), &db, kSqlReadonly, nullptr) != kSqlOk) {
+        std::cerr << "[npc-db] failed to open " << dbPath << ": "
+                  << (db ? sqlite3_errmsg(db) : "allocation failed") << '\n';
+        if (db) sqlite3_close(db);
+        return nullptr;
+    }
 
     sqlite3_stmt* stmt = nullptr;
     const char* sql =
         "SELECT z.canon, n.pos_x, n.pos_y, n.pos_z "
         "FROM npcs n JOIN zones z ON n.zone_id = z.zone_id;";
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == kSqlOk) {
-        while (sqlite3_step(stmt) == kSqlRow) {
-            const auto* canon = sqlite3_column_text(stmt, 0);
-            if (!canon) continue;
-            std::array<float, 3> p = {
-                static_cast<float>(sqlite3_column_double(stmt, 1)),
-                static_cast<float>(sqlite3_column_double(stmt, 2)),
-                static_cast<float>(sqlite3_column_double(stmt, 3)),
-            };
-            if (flipYZ) {
-                p[1] = -p[1];
-                p[2] = -p[2];
-            }
-            (*map)[reinterpret_cast<const char*>(canon)].push_back(p);
-        }
-        sqlite3_finalize(stmt);
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != kSqlOk) {
+        std::cerr << "[npc-db] failed to read NPC anchors: " << sqlite3_errmsg(db) << '\n';
+        sqlite3_close(db);
+        return nullptr;
     }
+    int step = 0;
+    while ((step = sqlite3_step(stmt)) == kSqlRow) {
+        const auto* canon = sqlite3_column_text(stmt, 0);
+        if (!canon) continue;
+        const std::array<float, 3> p = {
+            static_cast<float>(sqlite3_column_double(stmt, 1)),
+            static_cast<float>(sqlite3_column_double(stmt, 2)),
+            static_cast<float>(sqlite3_column_double(stmt, 3)),
+        };
+        (*map)[reinterpret_cast<const char*>(canon)].push_back(p);
+    }
+    if (step != kSqlDone) {
+        std::cerr << "[npc-db] failed while reading NPC anchors: " << sqlite3_errmsg(db) << '\n';
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        return nullptr;
+    }
+    sqlite3_finalize(stmt);
     sqlite3_close(db);
     return map;
 }
@@ -284,7 +288,7 @@ static bool ConvertFile(const std::filesystem::path& objPath,
     }
 
     // 2. Normalize winding (single pass, in the same coordinate space Recast sees)
-    if (!cfg.skipWindingNormalize) {
+    if (cfg.normalizeWinding) {
         const int flipped = NormalizeWinding(mesh);
         if (flipped) {
             std::cerr << "  [winding] flipped " << flipped << " triangles\n";
@@ -331,36 +335,19 @@ static bool ConvertFile(const std::filesystem::path& objPath,
 
     dtNavMesh* navMesh = nullptr;
     float usedCellSize = cfg.cs;
-    int usedMinNavComponentPolys = cfg.minNavComponentPolys;
     bool usedTiledFallback = false;
 
-    std::vector<float> fallbackSizes;
-    fallbackSizes.push_back(cfg.cs);
-    if (!cfg.lockCellSize) {
-        for (const float alt : {0.45f, 0.50f, 0.55f, 0.60f}) {
-            if (std::fabs(alt - cfg.cs) > 1e-6f) fallbackSizes.push_back(alt);
-        }
-    }
+    const auto fallbackSizes = BuildCellSizeCandidates(cfg.cs, cfg.lockCellSize);
 
     for (const float cs : fallbackSizes) {
-        const auto pruneThresholds =
-            BuildNavComponentPruneThresholds(cfg.minNavComponentPolys);
-
-        for (const int minPolys : pruneThresholds) {
-            if (GenerateMonolithicNavMesh(mesh, cfg, cs, minPolys, &navMesh)) {
-                usedCellSize = cs;
-                usedMinNavComponentPolys = minPolys;
-                break;
-            }
+        if (GenerateMonolithicNavMesh(mesh, cfg, cs, cfg.minNavComponentPolys, &navMesh)) {
+            usedCellSize = cs;
         }
         if (navMesh) break;
 
         // First-attempt fallback: keep requested cs and try tiled generation
         // before increasing cs.  Attempt tile sizes in order: cfg.tileSizeCells
         // (default 64), then 128 (if different).
-        // Note: tiled generation is only tried once per tile size (not looped
-        // over pruneThresholds) because connectivity-ratio failures are driven
-        // by tile size, not by the poly-pruning threshold.
         if (cs == cfg.cs) {
             const int tileSizeSeq[2] = {cfg.tileSizeCells, 128};
             const int nTileSizes = (cfg.tileSizeCells == 128) ? 1 : 2;
@@ -389,12 +376,6 @@ static bool ConvertFile(const std::filesystem::path& objPath,
         std::cerr << "  [fallback] used cs=" << usedCellSize
                   << " (instead of " << cfg.cs << ")\n";
     }
-    if (usedMinNavComponentPolys != cfg.minNavComponentPolys) {
-        std::cerr << "  [fallback] used min-nav-component-polys="
-                  << usedMinNavComponentPolys
-                  << " (instead of " << cfg.minNavComponentPolys << ")\n";
-    }
-
     LogZoneTransitionSource(objPath);
 
     // Zone-exit connectivity diagnostic: check that all zone-line exits land on
@@ -439,6 +420,8 @@ static bool ConvertFile(const std::filesystem::path& objPath,
 
     // If revoxelize is enabled, re-voxelize in the rotated frame
     if (cfg.flipYZ && cfg.revoxelize) {
+        std::cerr << "  [revoxelize] warning: lossy second pass may shrink walkable areas "
+                     "and change heights or connectivity\n";
         std::cerr << "  [revoxelize] extracting navmesh surface and re-voxelizing in-process...\n";
         dtNavMesh* revoxed = nullptr;
         if (!RevoxelizeNavMesh(navMesh, cfg, &revoxed) || !revoxed) {
@@ -495,7 +478,7 @@ static void PrintUsage(const char* exe)
         << "  " << exe << " --batch ./OBJs ./MSETs\n\n"
         << "Options:\n"
         << "  --preset <name>         Apply named conversion settings:\n"
-        << "                          minimal : only Recast params + winding +\n"
+        << "                          minimal : only Recast params +\n"
         << "                                    optional flip-yz (no weld/prune)\n"
         << "                          quality : weld 0.1, edge-weld 0.1\n"
         << "  --cs <f>                Voxel cell size             (default 0.40)\n"
@@ -556,11 +539,13 @@ static void PrintUsage(const char* exe)
         << "                          OBJ is already in Y-up space.  Zone-line\n"
         << "                          anchor coords from _connections.json are\n"
         << "                          also transformed when flip-yz is active.\n"
+        << "  --normalize-winding     Legacy mode: flip downward-facing triangles\n"
+        << "                          upward, including ceilings (default off).\n"
         << "  --revoxelize            After the default flip-yz, extract the\n"
         << "                          transformed navmesh surface in-process and\n"
         << "                          re-voxelize it in the rotated coordinate\n"
-        << "                          frame. Produces smoother\n"
-        << "                          paths at the cost of a second pass.\n"
+        << "                          frame. This lossy legacy operation may shrink\n"
+        << "                          walkable areas and alter heights or connectivity.\n"
         << "                          Not included in any preset; use only for\n"
         << "                          problematic zones. Has no effect when --no-flip-yz is passed.\n"
         << "  --debug-dump-dir <dir>  Write intermediate OBJ artifacts for\n"
@@ -702,6 +687,8 @@ int main(int argc, char** argv)
             cfg.lockCellSize = true;
         } else if (a == "--no-flip-yz") {
             cfg.flipYZ = false;
+        } else if (a == "--normalize-winding") {
+            cfg.normalizeWinding = true;
         } else if (a == "--revoxelize") {
             cfg.revoxelize = true;
         } else if (a == "--debug-dump-dir" && i + 1 < argc) {
@@ -742,6 +729,21 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    if (!std::isfinite(cfg.cs) || cfg.cs <= 0.0f ||
+        !std::isfinite(cfg.ch) || cfg.ch <= 0.0f ||
+        !std::isfinite(cfg.agentHeight) || cfg.agentHeight <= 0.0f ||
+        !std::isfinite(cfg.agentRadius) || cfg.agentRadius < 0.0f ||
+        !std::isfinite(cfg.agentClimb) || cfg.agentClimb < 0.0f ||
+        !std::isfinite(cfg.slopeAngle) || cfg.slopeAngle < 0.0f || cfg.slopeAngle >= 90.0f ||
+        !std::isfinite(cfg.edgeMaxLen) || !std::isfinite(cfg.edgeMaxError) ||
+        !std::isfinite(cfg.detailSampleDist) || !std::isfinite(cfg.detailSampleMaxErr) ||
+        !std::isfinite(cfg.weldTolerance) || !std::isfinite(cfg.edgeWeldTolerance) ||
+        !std::isfinite(cfg.deadPruneSnapRadius)) {
+        std::cerr << "Invalid conversion parameters: sizes and height must be positive, "
+                     "radius and climb nonnegative, and slope in [0, 90).\n";
+        return 1;
+    }
+
     std::vector<ConversionJob> jobs;
     std::string planError;
     if (!BuildConversionJobs(batchMode, arg1, arg2, jobs, planError)) {
@@ -768,7 +770,8 @@ int main(int argc, char** argv)
     // Pre-load all NPC anchors once before spawning any threads.  This avoids
     // concurrent sqlite3_open_v2 calls which can fail on WAL-mode databases.
     if (cfg.pruneDeadComponents && !cfg.npcDbPath.empty()) {
-        cfg.allNpcAnchors = LoadAllNpcAnchorsByCanon(cfg.npcDbPath, cfg.flipYZ);
+        cfg.allNpcAnchors = LoadAllNpcAnchorsByCanon(cfg.npcDbPath);
+        if (!cfg.allNpcAnchors) return 1;
         std::cerr << "[npc-db] pre-loaded NPC anchors for "
                   << cfg.allNpcAnchors->size() << " zone(s)\n";
     }

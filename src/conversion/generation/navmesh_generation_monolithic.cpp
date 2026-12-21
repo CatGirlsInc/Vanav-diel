@@ -55,7 +55,7 @@ bool GenerateMonolithicNavMesh(const ObjMesh&     mesh,
     rc.ch = cfg.ch;
     rc.walkableSlopeAngle = cfg.slopeAngle;
     rc.walkableHeight = static_cast<int>(std::ceil(cfg.agentHeight / cfg.ch));
-    rc.walkableClimb = static_cast<int>(std::ceil(cfg.agentClimb / cfg.ch));
+    rc.walkableClimb = static_cast<int>(std::floor(cfg.agentClimb / cfg.ch));
     rc.walkableRadius = static_cast<int>(std::ceil(cfg.agentRadius / rc.cs));
     rc.maxEdgeLen = static_cast<int>(cfg.edgeMaxLen / rc.cs);
     rc.maxSimplificationError = cfg.edgeMaxError;

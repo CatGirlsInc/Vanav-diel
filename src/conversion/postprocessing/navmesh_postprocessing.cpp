@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -54,40 +55,15 @@ struct AnchorSnapChoice {
     float     snapped[3] = {0.0f, 0.0f, 0.0f};
 };
 
-// Boundary/NPC anchors can sit slightly above floor level (or above stacked
-// walkable layers). To reduce accidental ceiling selection, probe several
-// vertical offsets and choose the lowest nearby snapped surface.
-AnchorSnapChoice FindAnchorPolyPreferLowerSurface(dtNavMeshQuery*   query,
+AnchorSnapChoice FindAnchorPoly(dtNavMeshQuery*   query,
                                                   const dtQueryFilter& filter,
                                                   const float        anchor[3],
                                                   const float        extents[3])
 {
-    static constexpr float kProbeYOffset[] = {0.0f, -1.0f, -2.0f, -3.5f, 1.0f};
-    const float maxHorizDistSq = extents[0] * extents[0] + extents[2] * extents[2];
-
     AnchorSnapChoice best;
-    for (const float yOff : kProbeYOffset) {
-        float probe[3] = {anchor[0], anchor[1] + yOff, anchor[2]};
-        dtPolyRef ref = 0;
-        float snapped[3] = {0.0f, 0.0f, 0.0f};
-        if (dtStatusFailed(query->findNearestPoly(probe, extents, &filter, &ref, snapped))
-                || ref == 0) {
-            continue;
-        }
-
-        const float dx = snapped[0] - anchor[0];
-        const float dz = snapped[2] - anchor[2];
-        const float horizDistSq = dx * dx + dz * dz;
-        if (horizDistSq > maxHorizDistSq) continue;
-
-        if (!best.found || snapped[1] < best.snapped[1]) {
-            best.found = true;
-            best.ref = ref;
-            best.snapped[0] = snapped[0];
-            best.snapped[1] = snapped[1];
-            best.snapped[2] = snapped[2];
-        }
-    }
+    const dtStatus status =
+        query->findNearestPoly(anchor, extents, &filter, &best.ref, best.snapped);
+    best.found = dtStatusSucceed(status) && best.ref != 0;
     return best;
 }
 
@@ -256,6 +232,10 @@ DeadComponentPruneStats PruneDeadNavMeshComponentsSafeInterior(
             for (unsigned int li = poly->firstLink; li != DT_NULL_LINK; li = tile->links[li].next) {
                 const dtPolyRef nb = tile->links[li].ref;
                 if (!nb || polyToComp.count(nb)) continue;
+                const dtMeshTile* neighborTile = nullptr;
+                const dtPoly* neighbor = nullptr;
+                if (dtStatusFailed(navMesh->getTileAndPolyByRef(nb, &neighborTile, &neighbor)) ||
+                    neighbor->flags == 0 || neighbor->getType() == DT_POLYTYPE_OFFMESH_CONNECTION) continue;
                 polyToComp[nb] = compId;
                 bfsQueue.push_back(nb);
             }
@@ -311,22 +291,22 @@ DeadComponentPruneStats PruneDeadNavMeshComponentsSafeInterior(
     }
 
     dtNavMeshQuery* query = dtAllocNavMeshQuery();
-    if (query) {
-        if (dtStatusSucceed(query->init(navMesh, 2048))) {
-            dtQueryFilter filter;
-            for (const auto& a : anchors) {
-                const AnchorSnapChoice snap = FindAnchorPolyPreferLowerSurface(
-                    query, filter, a.data(), extents);
-                if (snap.found && snap.ref) {
-                    const auto it = polyToComp.find(snap.ref);
-                    if (it != polyToComp.end()) {
-                        compLive[static_cast<std::size_t>(it->second)] = true;
-                    }
-                }
+    if (!query || dtStatusFailed(query->init(navMesh, 2048))) {
+        std::cerr << "Failed to initialize query for dead-component pruning; skipping pruning\n";
+        if (query) dtFreeNavMeshQuery(query);
+        return {};
+    }
+    dtQueryFilter filter;
+    for (const auto& a : anchors) {
+        const AnchorSnapChoice snap = FindAnchorPoly(query, filter, a.data(), extents);
+        if (snap.found && snap.ref) {
+            const auto it = polyToComp.find(snap.ref);
+            if (it != polyToComp.end()) {
+                compLive[static_cast<std::size_t>(it->second)] = true;
             }
         }
-        dtFreeNavMeshQuery(query);
     }
+    dtFreeNavMeshQuery(query);
 
     if (edgeMargin > 0.0f && std::isfinite(globalMinX) && std::isfinite(globalMinZ)) {
         for (std::size_t ci = 0; ci < componentSizes.size(); ++ci) {
@@ -384,24 +364,18 @@ bool RevoxelizeNavMesh(const dtNavMesh* inputNavMesh,
     BuildConfig revoxCfg = cfg;
     revoxCfg.flipYZ = false;
     revoxCfg.revoxelize = false;
-    revoxCfg.skipWindingNormalize = true;
+    revoxCfg.normalizeWinding = false;
     revoxCfg.weldTolerance = 0.0f;
     revoxCfg.edgeWeldTolerance = 0.0f;
     revoxCfg.minComponentTris = 0;
     revoxCfg.pruneDeadComponents = false;
 
     dtNavMesh* navMesh = nullptr;
-    const float fallbackSizes[] = {revoxCfg.cs, 0.45f, 0.50f, 0.55f, 0.60f};
+    const auto fallbackSizes = BuildCellSizeCandidates(revoxCfg.cs, revoxCfg.lockCellSize);
 
     for (const float cs : fallbackSizes) {
-        const auto pruneThresholds =
-            BuildNavComponentPruneThresholds(revoxCfg.minNavComponentPolys);
-
-        for (const int minPolys : pruneThresholds) {
-            if (GenerateMonolithicNavMesh(mesh, revoxCfg, cs, minPolys, &navMesh)) {
-                break;
-            }
-        }
+        GenerateMonolithicNavMesh(mesh, revoxCfg, cs,
+                                  revoxCfg.minNavComponentPolys, &navMesh);
         if (navMesh) break;
 
         if (cs == revoxCfg.cs) {

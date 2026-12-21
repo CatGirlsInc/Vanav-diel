@@ -45,6 +45,17 @@ void ComputeMeshBounds(const ObjMesh& mesh, float pad, float bmin[3], float bmax
     }
 }
 
+std::vector<float> BuildCellSizeCandidates(float requested, bool locked)
+{
+    std::vector<float> sizes{requested};
+    if (!locked) {
+        for (const float size : {0.45f, 0.50f, 0.55f, 0.60f}) {
+            if (size > requested) sizes.push_back(size);
+        }
+    }
+    return sizes;
+}
+
 NavComponentPruneStats PruneSmallNavPolyComponents(rcPolyMesh& pmesh,
                                                    int         minComponentPolys)
 {
@@ -139,18 +150,6 @@ NavComponentPruneStats PruneSmallNavPolyComponents(rcPolyMesh& pmesh,
     }
 
     return stats;
-}
-
-std::vector<int> BuildNavComponentPruneThresholds(int baseline)
-{
-    std::vector<int> thresholds;
-    thresholds.push_back(std::max(0, baseline));
-    for (const int threshold : {24, 32, 48, 64, 96, 128}) {
-        if (threshold > thresholds.back()) {
-            thresholds.push_back(threshold);
-        }
-    }
-    return thresholds;
 }
 
 DeadComponentPruneStats PruneDeadNavComponents(

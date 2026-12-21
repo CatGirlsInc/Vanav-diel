@@ -2,6 +2,7 @@
 
 #include "mesh_io.h"
 #include "navmesh_test_utils.h"
+#include "json/connection_metadata.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -29,98 +30,16 @@
 
 namespace {
 
-struct ZoneConnection {
-    std::array<float, 3> from;
-    std::array<float, 3> to;
-    std::string label;
-    std::string toZoneName;
-};
-
-struct ZoneConnectionData {
-    std::string zoneName;
-    std::vector<ZoneConnection> connections;
-};
-
-std::string ReadAll(const std::filesystem::path& path)
+vanav::json::ZoneConnectionData LoadZoneConnections(const std::filesystem::path& jsonPath)
 {
-    std::ifstream in(path);
-    if (!in) return {};
-    return std::string((std::istreambuf_iterator<char>(in)),
-                       std::istreambuf_iterator<char>());
-}
-
-bool ParseVec3ArrayAt(const std::string& src, std::size_t keyPos, std::array<float, 3>* out)
-{
-    const std::size_t lb = src.find('[', keyPos);
-    if (lb == std::string::npos) return false;
-    const std::size_t rb = src.find(']', lb);
-    if (rb == std::string::npos) return false;
-
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-    if (std::sscanf(src.c_str() + lb + 1, " %f , %f , %f", &x, &y, &z) != 3) {
-        return false;
+    vanav::json::ZoneConnectionData data;
+    if (!vanav::json::LoadZoneConnectionMetadata(jsonPath, &data)) return data;
+    for (auto& connection : data.connections) {
+        connection.from[1] = -connection.from[1];
+        connection.from[2] = -connection.from[2];
+        connection.to[1] = -connection.to[1];
+        connection.to[2] = -connection.to[2];
     }
-
-    // Match navmesh orientation used by converted MSETs (Rx 180deg): y -> -y, z -> -z.
-    *out = {x, -y, -z};
-    return true;
-}
-
-std::string ParseJsonStringFieldAfter(const std::string& src,
-                                      const std::string& key,
-                                      std::size_t startPos)
-{
-    const std::size_t keyPos = src.find(key, startPos);
-    if (keyPos == std::string::npos) return {};
-
-    const std::size_t q1 = src.find('"', keyPos + key.size());
-    if (q1 == std::string::npos) return {};
-
-    const std::size_t q2 = src.find('"', q1 + 1);
-    if (q2 == std::string::npos) return {};
-
-    return src.substr(q1 + 1, q2 - q1 - 1);
-}
-
-ZoneConnectionData LoadZoneConnections(const std::filesystem::path& jsonPath)
-{
-    ZoneConnectionData data;
-    const std::string content = ReadAll(jsonPath);
-    if (content.empty()) return data;
-
-    data.zoneName = ParseJsonStringFieldAfter(content, "\"zone_name\"", 0);
-
-    std::size_t pos = 0;
-    while ((pos = content.find("\"from_pos\"", pos)) != std::string::npos) {
-        std::array<float, 3> from{};
-        if (!ParseVec3ArrayAt(content, pos, &from)) {
-            pos += 10;
-            continue;
-        }
-
-        const std::size_t toPosKey = content.find("\"to_pos\"", pos);
-        if (toPosKey == std::string::npos) {
-            pos += 10;
-            continue;
-        }
-
-        std::array<float, 3> to{};
-        if (!ParseVec3ArrayAt(content, toPosKey, &to)) {
-            pos = toPosKey + 8;
-            continue;
-        }
-
-        ZoneConnection conn;
-        conn.from = from;
-        conn.to = to;
-        conn.label = ParseJsonStringFieldAfter(content, "\"label\"", pos);
-        conn.toZoneName = ParseJsonStringFieldAfter(content, "\"to_zone_name\"", pos);
-        data.connections.push_back(conn);
-        pos = toPosKey + 8;
-    }
-
     return data;
 }
 
@@ -153,7 +72,7 @@ void RunZonePathfindingRegression(const std::string& zoneCanonName)
         SKIP("Connections metadata missing for zone: " + connPath.string());
     }
 
-    const ZoneConnectionData data = LoadZoneConnections(connPath);
+    const vanav::json::ZoneConnectionData data = LoadZoneConnections(connPath);
     REQUIRE_FALSE(data.connections.empty());
 
     dtNavMesh* nav = nullptr;
@@ -161,7 +80,7 @@ void RunZonePathfindingRegression(const std::string& zoneCanonName)
     REQUIRE(nav != nullptr);
 
     for (std::size_t i = 0; i < data.connections.size(); ++i) {
-        const ZoneConnection& conn = data.connections[i];
+        const vanav::json::ZoneConnection& conn = data.connections[i];
         const std::string sectionName = conn.label.empty()
             ? ("connection_" + std::to_string(i))
             : conn.label;
@@ -202,7 +121,7 @@ void RunZoneLineMutualReachabilityRegression(
         SKIP("Connections metadata missing for zone: " + connPath.string());
     }
 
-    const ZoneConnectionData data = LoadZoneConnections(connPath);
+    const vanav::json::ZoneConnectionData data = LoadZoneConnections(connPath);
     REQUIRE_FALSE(data.connections.empty());
 
     dtNavMesh* nav = nullptr;
@@ -212,7 +131,7 @@ void RunZoneLineMutualReachabilityRegression(
     if (toZoneNameFilter.empty()) {
         std::vector<std::array<float, 3>> anchors;
         std::unordered_set<std::string> seen;
-        for (const ZoneConnection& conn : data.connections) {
+        for (const vanav::json::ZoneConnection& conn : data.connections) {
             char key[96] = {};
             std::snprintf(key, sizeof(key), "%.3f|%.3f|%.3f", conn.from[0], conn.from[1], conn.from[2]);
             if (seen.insert(key).second) {
@@ -256,7 +175,7 @@ void RunZoneLineMutualReachabilityRegression(
 
     std::map<std::string, std::vector<std::array<float, 3>>> anchorsByDestination;
     std::unordered_set<std::string> seenAnchorKey;
-    for (const ZoneConnection& conn : data.connections) {
+    for (const vanav::json::ZoneConnection& conn : data.connections) {
         const std::string toZoneNorm = NormalizeLabel(conn.toZoneName);
         if (seenDest.find(toZoneNorm) == seenDest.end()) {
             continue;

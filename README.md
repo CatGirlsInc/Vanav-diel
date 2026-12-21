@@ -24,6 +24,7 @@ Useful `vanav_convert` runtime options:
 - `--prune-unanchored-components` – prune disconnected navmesh components that have neither zone-line boundaries nor NPC anchors
 - `--npc-db <path>` – SQLite `zone_graph.db` path for NPC anchor loading (defaults to `./zone_graph.db` when pruning is enabled and file exists)
 - `--lock-cs` – keep the requested `--cs` and disable automatic cell-size fallback to coarser values
+- `--normalize-winding` – legacy mixed-winding mode; flips downward-facing triangles upward, including ceilings
 
 Example:
 
@@ -273,9 +274,9 @@ Conversion code is split by stage:
 - `src/conversion/generation/` - Recast/Detour navmesh generation
 - `src/conversion/postprocessing/` - navmesh-only processing (revoxelize, dead-component pruning, navmesh OBJ extraction)
 
-### --flip-yz: Coordinate Frame Transformation
+### Default Coordinate Frame Transformation
 
-`vanav_convert` applies this transform by default to convert FFXI's Z-up coordinate system to Recast's Y-up space:
+`vanav_convert` applies this transform by default to convert FFXI's Y-down coordinate system to Recast's Y-up space:
 
 ```bash
 ./vanav_convert zone.obj zone.bin
@@ -283,19 +284,27 @@ Conversion code is split by stage:
 
 Applies Rx(180°) rotation (Y→-Y, Z→-Z) to OBJ geometry before voxelization.
 
-### --revoxelize: Optimal Pathfinding
+OBJ triangle winding is preserved by default so ceilings are not treated as
+walkable floors. For mixed-winding exports, `--normalize-winding` restores the
+legacy behavior, but can create walkable ceiling surfaces.
 
-When used with the default transform, `--revoxelize` re-voxelizes the transformed navmesh surface in-process (inside `vanav_convert`) for optimal paths:
+Database NPC coordinates are expected in the same frame as the resulting
+navmesh. Zone connection JSON coordinates are transformed with the OBJ when
+the default transform is enabled.
+
+### --revoxelize: Legacy Second Pass
+
+When used with the default transform, `--revoxelize` re-voxelizes the generated
+navmesh surface in-process:
 
 ```bash
 ./vanav_convert --revoxelize zone.obj zone.bin
 ```
 
-**Why This Matters:** Recast's voxelization is axis-sensitive—the portal topology changes when geometry orientation changes relative to the voxel grid. Re-voxelizing in the rotated frame ensures pathfinding uses the intended portal topology.
-
-**Results:**
-- Al'Taieu: 11 waypoints → 3 waypoints (3.7× improvement)
-- Castle Oztroja: 36 components → 17 components, 64% file size reduction
+This opt-in legacy operation is lossy: it re-erodes an already-eroded surface,
+omits original obstacles and detail geometry, and can raise surfaces, narrow
+passages, or change connectivity. It does not guarantee better paths. Validate
+the resulting mesh before use; `--lock-cs` applies to both passes.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for architectural context on coordinate-space handling, axis sensitivity, and revoxelization trade-offs.
 

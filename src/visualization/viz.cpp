@@ -1,5 +1,6 @@
 #include "viz.h"
 #include "debugging/navmesh_debug_common.h"
+#include "json/connection_metadata.h"
 
 #include <raylib.h>
 #include <raymath.h>
@@ -22,32 +23,6 @@
 
 namespace {
 
-// ─── Zone transition JSON parsing (private helpers) ───────────────────────────
-
-std::optional<Vector3> ParseVec3ArrayAt(const std::string& s, std::size_t keyPos) {
-    const std::size_t lb = s.find('[', keyPos);
-    if (lb == std::string::npos) return std::nullopt;
-    const std::size_t rb = s.find(']', lb);
-    if (rb == std::string::npos) return std::nullopt;
-    const std::string body = s.substr(lb + 1, rb - lb - 1);
-
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-    if (std::sscanf(body.c_str(), " %f , %f , %f ", &x, &y, &z) != 3) {
-        return std::nullopt;
-    }
-    return Vector3{x, y, z};
-}
-
-std::string ParseJsonStringFieldAfter(const std::string& s, const std::string& key, std::size_t startPos) {
-    const std::size_t keyPos = s.find(key, startPos);
-    if (keyPos == std::string::npos) return {};
-    const std::size_t q1 = s.find('"', keyPos + key.size());
-    if (q1 == std::string::npos) return {};
-    const std::size_t q2 = s.find('"', q1 + 1);
-    if (q2 == std::string::npos) return {};
-    return s.substr(q1 + 1, q2 - q1 - 1);
-}
-
 std::filesystem::path GuessConnectionsPath(const std::filesystem::path& zoneBinPath) {
     const std::string file = zoneBinPath.stem().string() + "_connections.json";
     std::error_code ec;
@@ -65,19 +40,6 @@ struct HomePointMarker {
     Vector3 pos;
     std::string label;
 };
-
-std::optional<int> ParseJsonIntField(const std::string& s, const std::string& key) {
-    const std::size_t keyPos = s.find(key);
-    if (keyPos == std::string::npos) return std::nullopt;
-    const std::size_t colon = s.find(':', keyPos + key.size());
-    if (colon == std::string::npos) return std::nullopt;
-
-    int value = 0;
-    if (std::sscanf(s.c_str() + colon + 1, " %d", &value) != 1) {
-        return std::nullopt;
-    }
-    return value;
-}
 
 std::optional<int> ParseHomePointNumber(const std::string& text) {
     const std::size_t hashPos = text.find('#');
@@ -104,12 +66,11 @@ std::optional<int> GuessZoneIdFromConnectionsJson(const std::filesystem::path& z
     const std::filesystem::path jsonPath = GuessConnectionsPath(zoneBinPath);
     if (jsonPath.empty()) return std::nullopt;
 
-    std::ifstream in(jsonPath);
-    if (!in) return std::nullopt;
-
-    const std::string content((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-    return ParseJsonIntField(content, "\"zone_id\"");
+    vanav::json::ZoneConnectionData metadata;
+    if (!vanav::json::LoadZoneConnectionMetadata(jsonPath, &metadata)) {
+        return std::nullopt;
+    }
+    return metadata.zoneId;
 }
 
 #ifdef VANAV_VIEWER_HAS_SQLITE
@@ -389,37 +350,19 @@ std::vector<ZoneTransition> LoadZoneTransitions(const std::filesystem::path& zon
     const std::filesystem::path jsonPath = GuessConnectionsPath(zoneBinPath);
     if (jsonPath.empty()) return out;
 
-    std::ifstream f(jsonPath);
-    if (!f) return out;
-
-    const std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-
-    std::size_t pos = 0;
-    while ((pos = content.find("\"from_pos\"", pos)) != std::string::npos) {
-        const auto from = ParseVec3ArrayAt(content, pos);
-        const std::size_t toKey = content.find("\"to_pos\"", pos);
-        if (!from || toKey == std::string::npos) {
-            pos += 9;
-            continue;
-        }
-
-        const auto to = ParseVec3ArrayAt(content, toKey);
-        if (!to) {
-            pos = toKey + 7;
-            continue;
-        }
-
+    vanav::json::ZoneConnectionData metadata;
+    if (!vanav::json::LoadZoneConnectionMetadata(jsonPath, &metadata)) return out;
+    for (const auto& connection : metadata.connections) {
         ZoneTransition t{};
         if (flipYZ) {
-            t.from = {from->x, -from->y, -from->z};
-            t.to   = {to->x,   -to->y,   -to->z};
+            t.from = {connection.from[0], -connection.from[1], -connection.from[2]};
+            t.to   = {connection.to[0], -connection.to[1], -connection.to[2]};
         } else {
-            t.from = {from->x, from->y, from->z};
-            t.to   = {to->x,   to->y,   to->z};
+            t.from = {connection.from[0], connection.from[1], connection.from[2]};
+            t.to   = {connection.to[0], connection.to[1], connection.to[2]};
         }
-        t.toZoneName = ParseJsonStringFieldAfter(content, "\"to_zone_name\":", toKey);
+        t.toZoneName = connection.toZoneName;
         out.push_back(t);
-        pos = toKey + 7;
     }
 
     return out;
@@ -674,7 +617,7 @@ int RunVizMode(
                     dropdownOpen = false;
                 } else if (placeAction != PlaceAction::None && !mouseOnDropdown) {
                     // Raycast against the nav mesh to place a point
-                    const Ray ray = GetMouseRay(GetMousePosition(), camera);
+                    const Ray ray = GetScreenToWorldRay(GetMousePosition(), camera);
                     if (const auto hit = RaycastNavMesh(navTriangles, ray.position, ray.direction)) {
                         const int hitComponentId = (hit->triangleIndex >= 0 && hit->triangleIndex < static_cast<int>(navTriangles.size()))
                             ? navTriangles[hit->triangleIndex].componentId

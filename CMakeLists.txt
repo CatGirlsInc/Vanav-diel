@@ -50,8 +50,7 @@ if (NOT TARGET Detour)
   FetchContent_Declare(
     recastnavigation
     GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git
-    GIT_TAG v1.6.0
-    GIT_SHALLOW TRUE
+    GIT_TAG 9f4ce64458dfae86e1239c525ddc219c4e9e06f1
     GIT_PROGRESS TRUE
   )
   # Use a persistent base directory for dependencies to avoid re-downloading
@@ -60,6 +59,30 @@ if (NOT TARGET Detour)
   FetchContent_MakeAvailable(recastnavigation)
 endif()
 
+FetchContent_Declare(
+  jsoncpp
+  GIT_REPOSITORY https://github.com/open-source-parsers/jsoncpp.git
+  GIT_TAG 1.9.8
+  GIT_SHALLOW TRUE
+  GIT_PROGRESS TRUE
+)
+set(JSONCPP_WITH_TESTS OFF CACHE BOOL "" FORCE)
+set(JSONCPP_WITH_POST_BUILD_UNITTEST OFF CACHE BOOL "" FORCE)
+set(JSONCPP_WITH_EXAMPLE OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(jsoncpp)
+
+add_library(vanav_json STATIC
+  src/json/connection_metadata.cpp
+)
+target_include_directories(vanav_json PUBLIC
+  ${CMAKE_SOURCE_DIR}/src
+)
+target_include_directories(vanav_json PRIVATE
+  ${jsoncpp_SOURCE_DIR}/include
+)
+target_link_libraries(vanav_json PUBLIC jsoncpp_static)
+target_compile_options(vanav_json PRIVATE ${WARN_FLAGS})
+
 if (BUILD_BIN_VISUALIZER)
   set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
@@ -67,7 +90,7 @@ if (BUILD_BIN_VISUALIZER)
   FetchContent_Declare(
     raylib
     GIT_REPOSITORY https://github.com/raysan5/raylib.git
-    GIT_TAG 5.5
+    GIT_TAG 6.2
     GIT_SHALLOW TRUE
     GIT_PROGRESS TRUE
   )
@@ -78,7 +101,7 @@ if (BUILD_UNIT_TESTS)
   FetchContent_Declare(
     Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-    GIT_TAG v3.6.0
+    GIT_TAG v3.16.1
     GIT_SHALLOW TRUE
     GIT_PROGRESS TRUE
   )
@@ -117,6 +140,7 @@ target_include_directories(vanav_navmesh_debug_tool PUBLIC
 target_link_libraries(vanav_navmesh_debug_tool PUBLIC
   Detour
   vanav_navmesh_debug
+  vanav_json
 )
 
 add_library(vanav_zone_router STATIC
@@ -148,7 +172,7 @@ if (BUILD_BIN_CONVERT)
     ${CMAKE_SOURCE_DIR}/src/conversion
     ${CMAKE_SOURCE_DIR}/src/debugging
   )
-  target_link_libraries(vanav_convert PRIVATE Recast Detour vanav_navmesh_core vanav_navmesh_debug)
+  target_link_libraries(vanav_convert PRIVATE Recast Detour vanav_navmesh_core vanav_navmesh_debug vanav_json)
   if (SQLite3_FOUND)
     target_link_libraries(vanav_convert PRIVATE ${VANAV_SQLITE_LIB})
     target_compile_definitions(vanav_convert PRIVATE VANAV_CONVERT_HAS_SQLITE=1)
@@ -184,7 +208,7 @@ if (BUILD_BIN_ROUTING_SERVER)
     ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
     ${CMAKE_SOURCE_DIR}/src/conversion
   )
-  target_link_libraries(vanav_server PRIVATE Detour ${VANAV_SQLITE_LIB} vanav_zone_router)
+  target_link_libraries(vanav_server PRIVATE Detour ${VANAV_SQLITE_LIB} vanav_zone_router vanav_json)
   target_compile_options(vanav_server PRIVATE ${WARN_FLAGS})
 endif()
 
@@ -198,7 +222,7 @@ if (BUILD_BIN_DEBUG_TOOL)
     ${CMAKE_SOURCE_DIR}/src/pathfinding
     ${CMAKE_SOURCE_DIR}/src/pathfinding/routing
   )
-  target_link_libraries(vanav_debug PRIVATE vanav_zone_router vanav_navmesh_debug_tool)
+  target_link_libraries(vanav_debug PRIVATE vanav_zone_router vanav_navmesh_debug_tool vanav_json)
   target_compile_options(vanav_debug PRIVATE ${WARN_FLAGS})
 endif()
 
@@ -215,7 +239,7 @@ if (BUILD_BIN_VISUALIZER)
     ${CMAKE_SOURCE_DIR}/src/debugging
     ${CMAKE_SOURCE_DIR}/src/conversion
   )
-  target_link_libraries(vanav_viewer PRIVATE Detour raylib vanav_zone_router vanav_navmesh_debug)
+  target_link_libraries(vanav_viewer PRIVATE Detour raylib vanav_zone_router vanav_navmesh_debug vanav_json)
   if (SQLite3_FOUND)
     target_link_libraries(vanav_viewer PRIVATE ${VANAV_SQLITE_LIB})
     target_compile_definitions(vanav_viewer PRIVATE VANAV_VIEWER_HAS_SQLITE=1)
@@ -245,6 +269,11 @@ if (BUILD_UNIT_TESTS)
     src/pathfinding/route_request_utils.cpp
     src/pathfinding/routing/world_route.cpp
     src/conversion/obj_to_mset_cli.cpp
+    src/conversion/generation/navmesh_generation_common.cpp
+    src/conversion/generation/navmesh_generation_monolithic.cpp
+    src/conversion/generation/navmesh_generation_tiled.cpp
+    src/conversion/preprocessing/obj_preprocessing.cpp
+    src/conversion/postprocessing/navmesh_postprocessing.cpp
   )
   target_include_directories(vanav_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/test
@@ -259,6 +288,7 @@ if (BUILD_UNIT_TESTS)
     Catch2::Catch2WithMain
     vanav_navmesh_core
     vanav_zone_router
+    vanav_json
   )
   if (SQLite3_FOUND)
     target_link_libraries(vanav_tests PRIVATE ${VANAV_SQLITE_LIB})

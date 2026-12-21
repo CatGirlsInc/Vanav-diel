@@ -1,6 +1,7 @@
 #include "navmesh_debug_tool.h"
 
 #include <DetourAlloc.h>
+#include <json/json.h>
 
 #include <filesystem>
 #include <fstream>
@@ -108,75 +109,81 @@ std::string BuildJsonReport(
     const std::vector<debugnav::PointComponentLabel>& pointLabels,
     const std::optional<debugnav::GapDiagnosis>& diagnosis)
 {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(3);
-    out << "{\n";
-    out << "  \"mesh\": \"" << meshPath.string() << "\",\n";
-    out << "  \"walkable_poly_count\": " << index.walkablePolyCount << ",\n";
-    out << "  \"component_count\": " << index.components.size() << ",\n";
+    Json::Value report(Json::objectValue);
+    report["mesh"] = meshPath.string();
+    report["walkable_poly_count"] = Json::UInt64(index.walkablePolyCount);
+    report["component_count"] = Json::UInt64(index.components.size());
 
-    out << "  \"components\": ";
     if (!includeComponents) {
-        out << "null,\n";
+        report["components"] = Json::nullValue;
     } else {
-        out << "[\n";
-        for (std::size_t i = 0; i < index.components.size(); ++i) {
-            const auto& c = index.components[i];
-            out << "    {\"id\": " << c.componentId
-                << ", \"poly_count\": " << c.polyCount
-                << ", \"bounds_min\": [" << c.minBounds[0] << ", " << c.minBounds[1] << ", " << c.minBounds[2] << "]"
-                << ", \"bounds_max\": [" << c.maxBounds[0] << ", " << c.maxBounds[1] << ", " << c.maxBounds[2] << "]"
-                << ", \"centroid\": [" << c.centroid[0] << ", " << c.centroid[1] << ", " << c.centroid[2] << "]"
-                << "}";
-            out << (i + 1 < index.components.size() ? ",\n" : "\n");
+        Json::Value components(Json::arrayValue);
+        for (const auto& c : index.components) {
+            Json::Value component(Json::objectValue);
+            component["id"] = c.componentId;
+            component["poly_count"] = c.polyCount;
+            component["bounds_min"] = Json::arrayValue;
+            component["bounds_min"].append(c.minBounds[0]);
+            component["bounds_min"].append(c.minBounds[1]);
+            component["bounds_min"].append(c.minBounds[2]);
+            component["bounds_max"] = Json::arrayValue;
+            component["bounds_max"].append(c.maxBounds[0]);
+            component["bounds_max"].append(c.maxBounds[1]);
+            component["bounds_max"].append(c.maxBounds[2]);
+            component["centroid"] = Json::arrayValue;
+            component["centroid"].append(c.centroid[0]);
+            component["centroid"].append(c.centroid[1]);
+            component["centroid"].append(c.centroid[2]);
+            components.append(component);
         }
-        out << "  ],\n";
+        report["components"] = components;
     }
 
-    out << "  \"point_labels\": [\n";
-    for (std::size_t i = 0; i < pointLabels.size(); ++i) {
-        const auto& p = pointLabels[i];
-        out << "    {\"input\": [" << p.input[0] << ", " << p.input[1] << ", " << p.input[2] << "]"
-            << ", \"on_mesh\": " << (p.onMesh ? "true" : "false")
-            << ", \"snapped\": [" << p.snapped[0] << ", " << p.snapped[1] << ", " << p.snapped[2] << "]"
-            << ", \"component_id\": " << p.componentId
-            << ", \"snap_distance\": " << p.snapDistance
-            << "}";
-        out << (i + 1 < pointLabels.size() ? ",\n" : "\n");
+    Json::Value labels(Json::arrayValue);
+    for (const auto& p : pointLabels) {
+        Json::Value label(Json::objectValue);
+        label["input"] = Json::arrayValue;
+        label["input"].append(p.input[0]);
+        label["input"].append(p.input[1]);
+        label["input"].append(p.input[2]);
+        label["on_mesh"] = p.onMesh;
+        label["snapped"] = Json::arrayValue;
+        label["snapped"].append(p.snapped[0]);
+        label["snapped"].append(p.snapped[1]);
+        label["snapped"].append(p.snapped[2]);
+        label["component_id"] = p.componentId;
+        label["snap_distance"] = p.snapDistance;
+        labels.append(label);
     }
-    out << "  ]";
+    report["point_labels"] = labels;
 
     if (diagnosis.has_value()) {
         const auto& d = *diagnosis;
-        out << ",\n  \"diagnose_gap\": {\n";
-        out << "    \"same_component\": " << (d.sameComponent ? "true" : "false") << ",\n";
-        out << "    \"sampled_points\": " << d.sampledPoints << ",\n";
-        out << "    \"max_slope_deg\": " << d.maxSlopeDeg << ",\n";
-        out << "    \"max_step_height\": " << d.maxStepHeight << ",\n";
-        out << "    \"min_wall_distance\": " << d.minWallDistance << ",\n";
-        out << "    \"sampled_component_path\": [";
-        for (std::size_t i = 0; i < d.sampledComponentPath.size(); ++i) {
-            out << d.sampledComponentPath[i];
-            if (i + 1 < d.sampledComponentPath.size()) out << ", ";
+        Json::Value gap(Json::objectValue);
+        gap["same_component"] = d.sameComponent;
+        gap["sampled_points"] = d.sampledPoints;
+        gap["max_slope_deg"] = d.maxSlopeDeg;
+        gap["max_step_height"] = d.maxStepHeight;
+        gap["min_wall_distance"] = d.minWallDistance;
+        gap["sampled_component_path"] = Json::arrayValue;
+        for (const auto componentId : d.sampledComponentPath) {
+            gap["sampled_component_path"].append(componentId);
         }
-        out << "],\n";
-        out << "    \"reasons\": [\n";
-        for (std::size_t i = 0; i < d.reasons.size(); ++i) {
-            const auto& r = d.reasons[i];
-            out << "      {\"kind\": \"" << r.kind
-                << "\", \"measured\": " << r.measured
-                << ", \"suggested_threshold\": " << r.suggestedThreshold
-                << ", \"detail\": \"" << r.detail << "\"}";
-            out << (i + 1 < d.reasons.size() ? ",\n" : "\n");
+        gap["reasons"] = Json::arrayValue;
+        for (const auto& r : d.reasons) {
+            Json::Value reason(Json::objectValue);
+            reason["kind"] = r.kind;
+            reason["measured"] = r.measured;
+            reason["suggested_threshold"] = r.suggestedThreshold;
+            reason["detail"] = r.detail;
+            gap["reasons"].append(reason);
         }
-        out << "    ]\n";
-        out << "  }\n";
-    } else {
-        out << "\n";
+        report["diagnose_gap"] = gap;
     }
 
-    out << "}\n";
-    return out.str();
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "  ";
+    return Json::writeString(builder, report) + "\n";
 }
 
 int RunDebugTool(

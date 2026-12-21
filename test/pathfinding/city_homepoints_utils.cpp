@@ -2,6 +2,7 @@
 
 #include "mesh_io.h"
 #include "navmesh_test_utils.h"
+#include "json/connection_metadata.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -10,8 +11,6 @@
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -51,55 +50,28 @@ struct Vec3 {
     float z;
 };
 
-bool ParseVec3ArrayAt(const std::string& src, std::size_t keyPos, Vec3* out)
-{
-    const std::size_t lb = src.find('[', keyPos);
-    if (lb == std::string::npos) return false;
-
-    const std::size_t rb = src.find(']', lb);
-    if (rb == std::string::npos) return false;
-
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-    if (std::sscanf(src.c_str() + lb + 1, " %f , %f , %f", &x, &y, &z) != 3) {
-        return false;
-    }
-
-    // Zone-line coordinates in *_connections.json are in FFXI-native orientation.
-    out->x = x;
-    out->y = -y;
-    out->z = -z;
-    return true;
-}
-
 std::vector<Vec3> LoadZoneLineAnchors(const std::string& zoneCanon)
 {
     const std::filesystem::path jsonPath =
         std::filesystem::path(CONNECTIONS_DIR) / (zoneCanon + "_connections.json");
-    std::ifstream in(jsonPath);
-    if (!in) return {};
-
-    const std::string content((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
+    vanav::json::ZoneConnectionData metadata;
+    if (!vanav::json::LoadZoneConnectionMetadata(jsonPath, &metadata)) return {};
 
     std::vector<Vec3> anchors;
     std::unordered_set<std::string> seen;
 
-    std::size_t pos = 0;
-    while ((pos = content.find("\"from_pos\"", pos)) != std::string::npos) {
-        Vec3 anchor{};
-        if (!ParseVec3ArrayAt(content, pos, &anchor)) {
-            pos += 10;
-            continue;
-        }
+    for (const auto& connection : metadata.connections) {
+        const Vec3 anchor = {
+            connection.from[0],
+            -connection.from[1],
+            -connection.from[2],
+        };
 
         char key[96] = {};
         std::snprintf(key, sizeof(key), "%.3f|%.3f|%.3f", anchor.x, anchor.y, anchor.z);
         if (seen.insert(key).second) {
             anchors.push_back(anchor);
         }
-        pos += 10;
     }
 
     return anchors;

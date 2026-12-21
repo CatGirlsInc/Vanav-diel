@@ -35,15 +35,12 @@ struct BuildConfig {
 
     // When true (default), apply Rx(180°) (y→−y, z→−z) to the OBJ geometry
     // BEFORE voxelization, converting from FFXI Y-down (Direct3D) to standard
-    // Y-up (Recast) space.  NormalizeWinding runs once on the transformed
-    // geometry.  Disable with --no-flip-yz when the OBJ is already in Y-up space.
+    // Y-up (Recast) space. Disable with --no-flip-yz for Y-up geometry.
     // Zone-line anchor positions from _connections.json are also transformed.
     bool flipYZ = true;
 
-    // When true, skip the NormalizeWinding step.  Set automatically on the
-    // revoxelize second pass, whose input OBJ (extracted from the first-pass
-    // navmesh) already has consistent Y-up winding from Recast.
-    bool skipWindingNormalize = false;
+    // Opt in to legacy upward winding normalization for mixed-winding inputs.
+    bool normalizeWinding = false;
 
     // When true with flipYZ enabled, extract the navmesh vertices to a temp OBJ,
     // then re-voxelize that OBJ (without flipYZ, without winding normalization)
@@ -98,6 +95,7 @@ struct DeadComponentPruneStats {
 };
 
 void ComputeMeshBounds(const ObjMesh& mesh, float pad, float bmin[3], float bmax[3]);
+std::vector<float> BuildCellSizeCandidates(float requested, bool locked);
 
 NavComponentPruneStats PruneSmallNavPolyComponents(rcPolyMesh& pmesh,
                                                    int         minComponentPolys);
@@ -110,8 +108,6 @@ DeadComponentPruneStats PruneDeadNavComponents(
     rcPolyMesh&                              pmesh,
     const std::vector<std::array<float, 3>>& anchors,
     float                                    snapRadius);
-
-std::vector<int> BuildNavComponentPruneThresholds(int baseline);
 
 // Applies an X-axis 180° rotation (y → −y, z → −z) to all tile vertex data,
 // detail vertices, off-mesh connection positions, tile header bounds, and BVH

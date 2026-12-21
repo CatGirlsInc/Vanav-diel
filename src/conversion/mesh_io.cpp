@@ -3,6 +3,8 @@
 #include <DetourNavMesh.h>
 
 #include <cstdlib>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -10,6 +12,70 @@
 #include <vector>
 
 // ── OBJ loader ───────────────────────────────────────────────────────────────
+
+namespace {
+
+bool TriangulateFace(const std::vector<int>& face, const std::vector<float>& verts,
+                     std::vector<int>& tris)
+{
+    if (face.size() == 3) {
+        tris.insert(tris.end(), face.begin(), face.end());
+        return true;
+    }
+
+    double normal[3] = {};
+    for (std::size_t i = 0; i < face.size(); ++i) {
+        const float* a = &verts[face[i] * 3];
+        const float* b = &verts[face[(i + 1) % face.size()] * 3];
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    int drop = 0;
+    if (std::fabs(normal[1]) > std::fabs(normal[drop])) drop = 1;
+    if (std::fabs(normal[2]) > std::fabs(normal[drop])) drop = 2;
+    if (std::fabs(normal[drop]) < 1e-12) return false;
+    const int u = (drop + 1) % 3;
+    const int v = (drop + 2) % 3;
+    auto cross = [&](int a, int b, int c) {
+        const float* p = &verts[a * 3];
+        const float* q = &verts[b * 3];
+        const float* r = &verts[c * 3];
+        return (static_cast<double>(q[u]) - p[u]) * (r[v] - p[v]) -
+               (static_cast<double>(q[v]) - p[v]) * (r[u] - p[u]);
+    };
+    const double sign = normal[drop] > 0.0 ? 1.0 : -1.0;
+    std::vector<int> remaining = face;
+    while (remaining.size() > 3) {
+        bool clipped = false;
+        for (std::size_t i = 0; i < remaining.size(); ++i) {
+            const int a = remaining[(i + remaining.size() - 1) % remaining.size()];
+            const int b = remaining[i];
+            const int c = remaining[(i + 1) % remaining.size()];
+            if (sign * cross(a, b, c) <= 1e-12) continue;
+            bool contains = false;
+            for (const int p : remaining) {
+                if (p == a || p == b || p == c) continue;
+                if (sign * cross(a, b, p) >= -1e-12 &&
+                    sign * cross(b, c, p) >= -1e-12 &&
+                    sign * cross(c, a, p) >= -1e-12) {
+                    contains = true;
+                    break;
+                }
+            }
+            if (contains) continue;
+            tris.insert(tris.end(), {a, b, c});
+            remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(i));
+            clipped = true;
+            break;
+        }
+        if (!clipped) return false;
+    }
+    tris.insert(tris.end(), remaining.begin(), remaining.end());
+    return true;
+}
+
+} // namespace
 
 bool LoadObj(const std::filesystem::path& path, ObjMesh& mesh)
 {
@@ -19,8 +85,11 @@ bool LoadObj(const std::filesystem::path& path, ObjMesh& mesh)
         return false;
     }
 
+    ObjMesh loaded;
     std::string line;
+    std::size_t lineNumber = 0;
     while (std::getline(f, line)) {
+        ++lineNumber;
         if (line.empty() || line[0] == '#') continue;
 
         std::istringstream ss(line);
@@ -29,37 +98,47 @@ bool LoadObj(const std::filesystem::path& path, ObjMesh& mesh)
 
         if (token == "v") {
             float x, y, z;
-            ss >> x >> y >> z;
-            // Coordinate transformation is applied at export time (180, 0, 0 rotation).
-            mesh.verts.push_back(x);
-            mesh.verts.push_back(y);
-            mesh.verts.push_back(z);
+            if (!(ss >> x >> y >> z) || !std::isfinite(x) ||
+                !std::isfinite(y) || !std::isfinite(z)) {
+                std::cerr << "Invalid vertex at " << path << ":" << lineNumber << '\n';
+                return false;
+            }
+            loaded.verts.insert(loaded.verts.end(), {x, y, z});
         } else if (token == "f") {
             // Face indices are 1-based in OBJ; support "v", "v/vt", "v/vt/vn".
             std::vector<int> idxs;
             std::string faceToken;
             while (ss >> faceToken) {
-                const int idx = std::stoi(faceToken.substr(0, faceToken.find('/')));
-                // Negative indices not supported (FFXI OBJs don't use them).
-                idxs.push_back(idx > 0 ? idx - 1
-                                       : static_cast<int>(mesh.verts.size() / 3) + idx);
+                if (faceToken[0] == '#') break;
+                const std::string indexText = faceToken.substr(0, faceToken.find('/'));
+                int idx = 0;
+                const char* begin = indexText.data();
+                if (!indexText.empty() && indexText[0] == '+') ++begin;
+                const auto parsed = std::from_chars(begin,
+                                                     indexText.data() + indexText.size(), idx);
+                const auto vertexCount = static_cast<int>(loaded.verts.size() / 3);
+                if (parsed.ec != std::errc{} || parsed.ptr != indexText.data() + indexText.size() ||
+                    idx == 0 || idx > vertexCount || idx < -vertexCount) {
+                    std::cerr << "Invalid face index at " << path << ":" << lineNumber << '\n';
+                    return false;
+                }
+                idxs.push_back(idx > 0 ? idx - 1 : vertexCount + idx);
             }
-            // Fan-triangulate to support n-gons (OBJ files here are all
-            // triangles, but be defensive).
-            for (int i = 2; i < static_cast<int>(idxs.size()); ++i) {
-                mesh.tris.push_back(idxs[0]);
-                mesh.tris.push_back(idxs[i - 1]);
-                mesh.tris.push_back(idxs[i]);
+            if (idxs.size() < 3 || !TriangulateFace(idxs, loaded.verts, loaded.tris)) {
+                std::cerr << "Invalid or non-triangulable face at " << path
+                          << ":" << lineNumber << '\n';
+                return false;
             }
         }
         // Ignore: mtllib, vt, vn, s, o, g, ...
     }
 
-    if (mesh.verts.empty() || mesh.tris.empty()) {
+    if (f.bad() || loaded.verts.empty() || loaded.tris.empty()) {
         std::cerr << "No geometry in " << path << '\n';
         return false;
     }
 
+    mesh = std::move(loaded);
     return true;
 }
 

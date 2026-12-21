@@ -1,5 +1,6 @@
 #include "routing/world_route.h"
 #include "route_request_utils.h"
+#include <json/json.h>
 
 #include <algorithm>
 #include <array>
@@ -70,168 +71,6 @@ ServerArgs ParseArgs(int argc, char** argv) {
         }
     }
     return args;
-}
-
-std::string JsonEscape(const std::string& in) {
-    std::string out;
-    out.reserve(in.size() + 16);
-    for (char c : in) {
-        switch (c) {
-        case '\\': out += "\\\\"; break;
-        case '"': out += "\\\""; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default: out += c; break;
-        }
-    }
-    return out;
-}
-
-std::optional<std::string> ExtractJsonString(const std::string& body, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) {
-        ++pos;
-    }
-    if (pos >= body.size() || body[pos] != '"') {
-        return std::nullopt;
-    }
-    ++pos;
-
-    std::string value;
-    bool escape = false;
-    for (; pos < body.size(); ++pos) {
-        const char c = body[pos];
-        if (escape) {
-            switch (c) {
-            case 'n': value.push_back('\n'); break;
-            case 'r': value.push_back('\r'); break;
-            case 't': value.push_back('\t'); break;
-            case '"': value.push_back('"'); break;
-            case '\\': value.push_back('\\'); break;
-            default: value.push_back(c); break;
-            }
-            escape = false;
-            continue;
-        }
-        if (c == '\\') {
-            escape = true;
-            continue;
-        }
-        if (c == '"') {
-            return value;
-        }
-        value.push_back(c);
-    }
-
-    return std::nullopt;
-}
-
-std::optional<int> ExtractJsonInt(const std::string& body, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) {
-        ++pos;
-    }
-
-    std::size_t end = pos;
-    if (end < body.size() && (body[end] == '-' || body[end] == '+')) {
-        ++end;
-    }
-    while (end < body.size() && std::isdigit(static_cast<unsigned char>(body[end]))) {
-        ++end;
-    }
-    if (end == pos) {
-        return std::nullopt;
-    }
-
-    try {
-        return std::stoi(body.substr(pos, end - pos));
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-std::optional<float> ExtractJsonFloat(const std::string& body, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) {
-        ++pos;
-    }
-
-    std::size_t end = pos;
-    if (end < body.size() && (body[end] == '-' || body[end] == '+')) {
-        ++end;
-    }
-    bool hasDigit = false;
-    while (end < body.size() && std::isdigit(static_cast<unsigned char>(body[end]))) {
-        ++end;
-        hasDigit = true;
-    }
-    if (end < body.size() && body[end] == '.') {
-        ++end;
-        while (end < body.size() && std::isdigit(static_cast<unsigned char>(body[end]))) {
-            ++end;
-            hasDigit = true;
-        }
-    }
-    if (!hasDigit) {
-        return std::nullopt;
-    }
-
-    try {
-        return std::stof(body.substr(pos, end - pos));
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-bool ExtractJsonBool(const std::string& body, const std::string& key, bool defaultValue) {
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) {
-        return defaultValue;
-    }
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) {
-        return defaultValue;
-    }
-    ++pos;
-    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) {
-        ++pos;
-    }
-    if (body.compare(pos, 4, "true") == 0) {
-        return true;
-    }
-    if (body.compare(pos, 5, "false") == 0) {
-        return false;
-    }
-    return defaultValue;
 }
 
 bool BuildWorldRouteOutput(
@@ -326,12 +165,29 @@ bool BuildWorldRouteOutput(
     return true;
 }
 
-std::string MakeJsonOk(const std::string& payloadFieldJson) {
-    return std::string("{\"ok\":true,") + payloadFieldJson + "}";
+std::string WriteJson(const Json::Value& value)
+{
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    return Json::writeString(builder, value);
 }
 
-std::string MakeJsonError(const std::string& message) {
-    return std::string("{\"ok\":false,\"error\":\"") + JsonEscape(message) + "\"}";
+std::string MakeJsonOk(const Json::Value& payload)
+{
+    Json::Value response(Json::objectValue);
+    response["ok"] = true;
+    for (const auto& key : payload.getMemberNames()) {
+        response[key] = payload[key];
+    }
+    return WriteJson(response);
+}
+
+std::string MakeJsonError(const std::string& message)
+{
+    Json::Value response(Json::objectValue);
+    response["ok"] = false;
+    response["error"] = message;
+    return WriteJson(response);
 }
 
 std::string ProcessApiRequest(
@@ -339,80 +195,111 @@ std::string ProcessApiRequest(
     const std::filesystem::path& navMeshDir,
     const std::string& body)
 {
-    const std::optional<std::string> command = ExtractJsonString(body, "command");
-    if (!command || command->empty()) {
+    Json::CharReaderBuilder readerBuilder;
+    readerBuilder["collectComments"] = false;
+    Json::Value request;
+    JSONCPP_STRING parseErrors;
+    std::istringstream bodyStream(body);
+    if (!Json::parseFromStream(readerBuilder, bodyStream, &request, &parseErrors) ||
+        !request.isObject()) {
+        return MakeJsonError("invalid JSON request");
+    }
+
+    const Json::Value& commandValue = request["command"];
+    if (!commandValue.isString() || commandValue.asString().empty()) {
         return MakeJsonError("missing command");
     }
+    const std::string command = commandValue.asString();
 
-    if (*command == "PING") {
-        return MakeJsonOk("\"result\":\"PONG\"");
+    if (command == "PING") {
+        Json::Value payload(Json::objectValue);
+        payload["result"] = "PONG";
+        return MakeJsonOk(payload);
     }
 
-    if (*command == "ZONE_NAME") {
-        const std::optional<int> zoneId = ExtractJsonInt(body, "zone_id");
-        if (!zoneId) {
+    if (command == "ZONE_NAME") {
+        const Json::Value& zoneIdValue = request["zone_id"];
+        if (!zoneIdValue.isInt()) {
             return MakeJsonError("ZONE_NAME requires zone_id");
         }
-        const std::optional<std::string> zoneName = LookupZoneNameById(graph, *zoneId);
+        const std::optional<std::string> zoneName = LookupZoneNameById(graph, zoneIdValue.asInt());
         if (!zoneName) {
             return MakeJsonError("unknown zone id");
         }
-        return MakeJsonOk(std::string("\"zone_name\":\"") + JsonEscape(*zoneName) + "\"");
+        Json::Value payload(Json::objectValue);
+        payload["zone_name"] = *zoneName;
+        return MakeJsonOk(payload);
     }
 
-    if (*command == "MATCH") {
-        const std::optional<std::string> query = ExtractJsonString(body, "query");
-        if (!query) {
+    if (command == "MATCH") {
+        const Json::Value& queryValue = request["query"];
+        if (!queryValue.isString()) {
             return MakeJsonError("MATCH requires query");
         }
         int limit = 10;
-        if (const std::optional<int> parsedLimit = ExtractJsonInt(body, "limit")) {
-            limit = std::max(1, *parsedLimit);
+        if (request.isMember("limit")) {
+            if (!request["limit"].isInt()) return MakeJsonError("MATCH limit must be an integer");
+            limit = std::max(1, request["limit"].asInt());
         }
-        const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(graph, *query, static_cast<std::size_t>(limit));
+        const std::vector<WorldTargetMatch> matches = FindWorldTargetMatches(
+            graph, queryValue.asString(), static_cast<std::size_t>(limit));
 
-        std::ostringstream out;
-        out << "{\"ok\":true,\"matches\":[";
+        Json::Value payload(Json::objectValue);
+        payload["matches"] = Json::arrayValue;
         for (std::size_t i = 0; i < matches.size(); ++i) {
             const WorldTargetMatch& m = matches[i];
-            if (i > 0) {
-                out << ',';
-            }
-            out << "{"
-                << "\"index\":" << i << ','
-                << "\"score\":" << m.matchScore << ','
-                << "\"kind\":\"" << JsonEscape(m.matchKind) << "\"," 
-                << "\"zone_name\":\"" << JsonEscape(m.npc.zoneName) << "\"," 
-                << "\"name\":\"" << JsonEscape(m.npc.name) << "\"," 
-                << "\"matched_label\":\"" << JsonEscape(m.matchedLabel) << "\"," 
-                << "\"zone_id\":" << m.npc.zoneId << ','
-                << "\"pos_x\":" << m.npc.posX << ','
-                << "\"pos_y\":" << m.npc.posY << ','
-                << "\"pos_z\":" << m.npc.posZ << ','
-                << "\"npcid\":" << m.npc.npcid
-                << "}";
+            Json::Value match(Json::objectValue);
+            match["index"] = Json::UInt64(i);
+            match["score"] = m.matchScore;
+            match["kind"] = m.matchKind;
+            match["zone_name"] = m.npc.zoneName;
+            match["name"] = m.npc.name;
+            match["matched_label"] = m.matchedLabel;
+            match["zone_id"] = m.npc.zoneId;
+            match["pos_x"] = m.npc.posX;
+            match["pos_y"] = m.npc.posY;
+            match["pos_z"] = m.npc.posZ;
+            match["npcid"] = Json::Int64(m.npc.npcid);
+            payload["matches"].append(match);
         }
-        out << "]}";
-        return out.str();
+        return MakeJsonOk(payload);
     }
 
-    if (*command == "WORLD_ROUTE") {
-        const std::optional<std::string> start = ExtractJsonString(body, "start_name");
-        const std::optional<std::string> end = ExtractJsonString(body, "end_name");
-        if (!end) {
+    if (command == "WORLD_ROUTE") {
+        std::optional<std::string> start;
+        if (request.isMember("start_name")) {
+            if (!request["start_name"].isString()) return MakeJsonError("start_name must be a string");
+            start = request["start_name"].asString();
+        }
+        if (!request["end_name"].isString()) {
             return MakeJsonError("WORLD_ROUTE requires end_name");
         }
+        const std::string end = request["end_name"].asString();
 
-        const std::optional<float> startX = ExtractJsonFloat(body, "start_x");
-        const std::optional<float> startY = ExtractJsonFloat(body, "start_y");
-        const std::optional<float> startZ = ExtractJsonFloat(body, "start_z");
+        auto readFloat = [&request](const char* key) -> std::optional<float> {
+            if (!request.isMember(key)) return std::nullopt;
+            if (!request[key].isNumeric()) return std::nullopt;
+            return request[key].asFloat();
+        };
+        const std::optional<float> startX = readFloat("start_x");
+        const std::optional<float> startY = readFloat("start_y");
+        const std::optional<float> startZ = readFloat("start_z");
+        for (const char* key : {"start_x", "start_y", "start_z"}) {
+            if (request.isMember(key) && !request[key].isNumeric()) {
+                return MakeJsonError(std::string(key) + " must be a number");
+            }
+        }
         const bool hasAnyStartCoord = startX.has_value() || startY.has_value() || startZ.has_value();
         const bool hasAllStartCoords = startX.has_value() && startY.has_value() && startZ.has_value();
         if (hasAnyStartCoord && !hasAllStartCoords) {
             return MakeJsonError("WORLD_ROUTE requires all of start_x/start_y/start_z when any are provided");
         }
 
-        const std::optional<int> startZoneId = ExtractJsonInt(body, "start_zone_id");
+        std::optional<int> startZoneId;
+        if (request.isMember("start_zone_id")) {
+            if (!request["start_zone_id"].isInt()) return MakeJsonError("start_zone_id must be an integer");
+            startZoneId = request["start_zone_id"].asInt();
+        }
         if (!start && !hasAllStartCoords) {
             return MakeJsonError("WORLD_ROUTE requires start_name, or start_zone_id with start_x/start_y/start_z");
         }
@@ -425,18 +312,33 @@ std::string ProcessApiRequest(
             startCoords = std::array<float, 3>{*startX, *startY, *startZ};
         }
 
-        const int startIndex = ExtractJsonInt(body, "start_index").value_or(-1);
-        const int endIndex = ExtractJsonInt(body, "end_index").value_or(-1);
-        const bool fileOutput = ExtractJsonBool(body, "file_output", true);
-        const bool smoothFollow = ExtractJsonBool(body, "smooth_follow", false);
+        auto readInt = [&request](const char* key, int defaultValue) {
+            if (!request.isMember(key)) return defaultValue;
+            return request[key].isInt() ? request[key].asInt() : defaultValue;
+        };
+        auto readBool = [&request](const char* key, bool defaultValue) {
+            if (!request.isMember(key)) return defaultValue;
+            return request[key].isBool() ? request[key].asBool() : defaultValue;
+        };
+        const int startIndex = readInt("start_index", -1);
+        const int endIndex = readInt("end_index", -1);
+        const bool fileOutput = readBool("file_output", true);
+        const bool smoothFollow = readBool("smooth_follow", false);
 
         WorldPathOptions pathOptions;
         pathOptions.smoothFollow = smoothFollow;
-        if (const std::optional<float> followStep = ExtractJsonFloat(body, "follow_step")) {
+        if (const std::optional<float> followStep = readFloat("follow_step")) {
             pathOptions.followStepSize = std::max(0.05f, *followStep);
         }
-        if (const std::optional<int> followMax = ExtractJsonInt(body, "follow_max")) {
-            pathOptions.followMaxPoints = std::max(8, *followMax);
+        if (request.isMember("follow_step") && !readFloat("follow_step")) {
+            return MakeJsonError("follow_step must be a number");
+        }
+        if (request.isMember("follow_max") && !request["follow_max"].isInt()) {
+            return MakeJsonError("follow_max must be an integer");
+        }
+        if (request.isMember("follow_max")) {
+            const int followMax = request["follow_max"].asInt();
+            pathOptions.followMaxPoints = std::max(8, followMax);
         }
 
         std::string routeText;
@@ -444,7 +346,7 @@ std::string ProcessApiRequest(
         if (!BuildWorldRouteOutput(graph,
                                    navMeshDir,
                                    start,
-                                   *end,
+                                   end,
                                    startIndex,
                                    endIndex,
                                    startCoords,
@@ -456,7 +358,9 @@ std::string ProcessApiRequest(
             return MakeJsonError(routeError.empty() ? "world route failed" : routeError);
         }
 
-        return MakeJsonOk(std::string("\"route_text\":\"") + JsonEscape(routeText) + "\"");
+        Json::Value payload(Json::objectValue);
+        payload["route_text"] = routeText;
+        return MakeJsonOk(payload);
     }
 
     return MakeJsonError("unknown command");
